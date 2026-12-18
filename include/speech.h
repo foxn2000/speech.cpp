@@ -62,7 +62,7 @@ extern "C" {
  * version and a minor version of m or more. Version 4.0 is first released with speech.cpp 0.10.0, and a declaration
  * added since says the version that added it.
  */
-#define SPEECH_API_VERSION_MINOR 7
+#define SPEECH_API_VERSION_MINOR 8
 
 /** The SPEECH_API_VERSION_MAJOR the library was built with, for a caller that loads it at run time. */
 SPEECH_API int speech_api_version_major(void);
@@ -438,13 +438,13 @@ typedef enum speech_option {
      */
     SPEECH_OPT_FIFO_LEN = 49,
     /**
-     * "chunk_len", an integer of 1 or more: the 80 ms frames of a diarization's chunk, each step's new audio. Without it
+     * "chunk_len", an integer of 1 or more: the 80 ms frames of a diarization or Haas streaming chunk. Without it
      * the streaming mode's.
      */
     SPEECH_OPT_CHUNK_LEN = 50,
     /**
-     * "chunk_right_context", an integer of 0 or more: the 80 ms frames after a chunk that its step hears without
-     * diarizing them, which a stream waits for. Without it the streaming mode's.
+     * "chunk_right_context", an integer of 0 or more: the 80 ms frames of lookahead for a diarization or Haas
+     * streaming chunk. Without it the model's default for the streaming mode.
      */
     SPEECH_OPT_CHUNK_RIGHT_CONTEXT = 51,
     /**
@@ -494,12 +494,12 @@ typedef enum speech_option {
      * whitespace alone are skipped, a value of such lines alone is refused when the request runs, and "" (the neutral
      * value) gives none. The decoding boosts the keywords' spellings,
      * and the text has each keyword found in it in its written form, which no decoding's tokens make, so timestamps
-     * with keywords is refused when the request runs. A model whose file offers it takes it (Haas-ja-v1.0).
+     * with keywords is refused when the request runs. A model whose file offers it takes it (Haas).
      */
     SPEECH_OPT_KEYWORDS = 60,
     /**
      * "keywords_alpha", a number above 0: how strongly the decoding boosts the keywords, Haas-ASR's alpha. Setting it
-     * without keywords is refused when the request runs.
+     * without keywords is refused when the request runs. Haas-ja-v1.5 reduces the default for more than 20 words.
      */
     SPEECH_OPT_KEYWORDS_ALPHA = 61,
     /**
@@ -565,7 +565,7 @@ typedef enum speech_option {
     SPEECH_OPT_CHUNK_SIZE_MS = 76,
     /**
      * "transcript_mode", a string: the style of a recognition's text, one of the modes its model declares: "verbatim"
-     * keeps fillers and repetitions, "clean" leaves them out. Added in 4.5.
+     * keeps fillers and repetitions, "clean" (Cohere) or "intended" (Haas) leaves them out. Added in 4.5.
      */
     SPEECH_OPT_TRANSCRIPT_MODE = 77,
     /**
@@ -613,7 +613,17 @@ typedef enum speech_option {
      * codec's own or the name of a smaller decoder distilled from it that the model file holds, which decodes faster at
      * the same rate with a little less fidelity. Added in 4.7.
      */
-    SPEECH_OPT_CODEC_DECODER = 85
+    SPEECH_OPT_CODEC_DECODER = 85,
+    /**
+     * "voiceprint", a string: the speaker to follow, a unit vector of little-endian float32 values encoded as
+     * standard base64 (192 values for Haas-ja-v1.5). An empty string follows all speakers. Added in 4.8.
+     */
+    SPEECH_OPT_VOICEPRINT = 86,
+    /**
+     * "streaming", a boolean: recognize with the model's streaming windows, with chunk_len frames per step and
+     * chunk_right_context frames of lookahead. False uses the whole recording. Added in 4.8.
+     */
+    SPEECH_OPT_STREAMING = 87
 } speech_option;
 
 /** The type of an option's values, which names the setter that takes them. */

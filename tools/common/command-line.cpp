@@ -4,8 +4,11 @@
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 
+#include "base64.h"
 #include "spelling.h"
 #include "terminal.h"
 
@@ -157,6 +160,15 @@ CommandLine parse_command_line(const Command & command, const std::vector<std::s
                 if (task && o.task == *task && o.option.option == option) throw UsageError(name + " is given twice; give it once");
             }
             try {
+                // A local file keeps the voiceprint itself out of the process arguments and shell history.
+                if (option == SPEECH_OPT_VOICEPRINT && !value.empty() && value.front() == '@') {
+                    std::ifstream file(std::filesystem::u8path(value.substr(1)), std::ios::binary);
+                    if (!file) throw UsageError("cannot open voiceprint " + value.substr(1));
+                    uint8_t bytes[4096];
+                    file.read(reinterpret_cast<char *>(bytes), sizeof bytes);
+                    if (!file.eof() || file.bad() || !file.gcount()) throw UsageError("give a nonempty .f32 voiceprint smaller than 4 KiB");
+                    value = base64(bytes, (size_t) file.gcount());
+                }
                 const RequestOption read{option, option_from_text(option, value)};
                 if (task) line.task_options.push_back({*task, read});
                 else line.options.push_back(read);

@@ -73,7 +73,12 @@ public:
     ggml_tensor * project(ggml_context * ctx, ggml_tensor * encoded) const;
 
     /** The encoder's output for `features` ([frames, mels] row-major) through project(), [T, width] row-major. */
-    std::vector<float> encode(const std::vector<float> & features, int64_t frames);
+    std::vector<float> encode(const std::vector<float> & features, int64_t frames,
+                              const std::vector<float> & voiceprint = {}, const HaasWindow * window = nullptr);
+
+    /** The frames emitted by successive Haas windows, ready for a single continuous TDT decoding. */
+    std::vector<float> encode_windows(const std::vector<float> & samples, HaasWindow window, const std::vector<float> & voiceprint,
+                                      const DecodingProgress & progress);
 
     /**
      * A streaming model's output for `features` ([frames, mels] row-major), computed chunk by chunk with the encoder's
@@ -141,13 +146,14 @@ public:
 
     /**
      * The tokens of encode()'s output with the frames they were emitted on, by the decoding of decodings() named
-     * `name`, computed where `on` says, telling `progress` how far it has come.
+     * `name`, computed where `on` says, telling `progress` how far it has come. Haas takes a row of pred.mode as
+     * `mode`, or -1 for its default.
      */
     Decoding decoding(const std::vector<float> & projected, const std::string & name, DecodeOn on = DecodeOn::Cpu,
-                      const DecodingProgress & progress = {});
+                      const DecodingProgress & progress = {}, int mode = -1);
     /** The same with `boost`'s words boosted, by a decoding that boosts them (TdtDecoder). */
     Decoding decoding(const std::vector<float> & projected, const std::string & name, DecodeOn on, const DecodingProgress & progress,
-                      const Boost & boost);
+                      const Boost & boost, int mode = -1);
     /** The same with the default decoding. */
     Decoding decoding(const std::vector<float> & projected) { return decoding(projected, decodings().front()); }
 

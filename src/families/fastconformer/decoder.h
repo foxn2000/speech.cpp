@@ -51,9 +51,9 @@ public:
      */
     virtual Decoding decode(const std::vector<float> & projected, ggml_backend_t backend, const DecodingProgress & progress) const = 0;
 
-    /** The same with `boost`'s words boosted, by a decoding that boosts words (TDT's); any other throws. */
+    /** TDT takes a prediction mode and optionally boosts words. Other decodings take only the default mode and no words. */
     virtual Decoding decode(const std::vector<float> & projected, ggml_backend_t backend, const DecodingProgress & progress,
-                            const Boost & boost) const;
+                            int mode, const Boost * boost = nullptr) const;
 
     virtual int blank() const = 0;
 };

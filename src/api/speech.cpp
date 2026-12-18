@@ -181,6 +181,8 @@ const OptionName vocabulary[] = {
     {"cfg_min_t_tag", SPEECH_TYPE_FLOAT},
     {"original_text", SPEECH_TYPE_STRING},
     {"codec_decoder", SPEECH_TYPE_STRING},
+    {"voiceprint", SPEECH_TYPE_STRING},
+    {"streaming", SPEECH_TYPE_BOOL},
 };
 constexpr size_t kOptions = sizeof vocabulary / sizeof vocabulary[0];
 

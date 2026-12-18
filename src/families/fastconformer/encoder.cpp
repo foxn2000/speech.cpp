@@ -17,15 +17,43 @@ namespace fastconformer {
 
 namespace {
 
+/** The taps channel-fastest, as the CPU asserts and Vulkan's shader reads them without looking at the strides. */
+ggml_tensor * depthwise_kernel(ggml_context * ctx, ggml_tensor * kernel) {
+    return ggml_permute(ctx, ggml_cont(ctx, ggml_permute(ctx, kernel, 2, 3, 1, 0)), 3, 2, 0, 1);
+}
+
 /**
  * The depthwise convolution of `x` [channels, width, height] by `kernel` [kw, kh, 1, channels], [channels, width',
- * height']: ggml_conv_2d_dw_direct() on the channel-fastest layout, which its result keeps, with the kernel's taps
- * channel-fastest as well, as the CPU asserts and Vulkan's shader reads them without looking at the strides.
+ * height']: ggml_conv_2d_dw_direct() on the channel-fastest layout, which its result keeps.
  */
 ggml_tensor * depthwise(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kernel, int stride, int pad_w, int pad_h) {
-    kernel = ggml_permute(ctx, ggml_cont(ctx, ggml_permute(ctx, kernel, 2, 3, 1, 0)), 3, 2, 0, 1);
     ggml_tensor * y = ggml_conv_2d_dw_direct(ctx, kernel, ggml_permute(ctx, x, 2, 0, 1, 3), stride, stride, pad_w, pad_h, 1, 1);
     return ggml_permute(ctx, y, 1, 2, 0, 3);
+}
+
+/**
+ * Haas's allowed_attention() and dynamic chunk convolution share a right edge. Each chunk of queries sees the
+ * chunk and its left and right context. The first chunk can start before the buffer when the left context ends
+ * partway through a chunk. Each superdiagonal of the mask gives the frames a right-hand convolution tap misses.
+ */
+ggml_tensor * window_mask(Graph & g, int64_t t, const HaasWindow & w, int right_pad, std::vector<ggml_tensor *> & tap_masks) {
+    if (w.chunk <= 0 || w.left < 0 || w.right < 0 || w.offset < 0) throw std::logic_error("invalid Haas streaming window");
+    std::vector<float> mask((size_t) (t * t), -std::numeric_limits<float>::infinity());
+    const int rem = w.offset % w.chunk;
+    for (int64_t start = rem ? rem - w.chunk : 0; start < t; start += w.chunk) {
+        const int64_t first = std::max<int64_t>(0, start - w.left), end = std::min(t, start + w.chunk + w.right);
+        for (int64_t i = std::max<int64_t>(0, start); i < std::min(t, start + w.chunk); i++) {
+            std::fill(mask.data() + i * t + first, mask.data() + i * t + end, 0.0f);
+        }
+    }
+    for (int64_t o = (int64_t) w.right + 1; o <= right_pad && o < t; o++) {
+        std::vector<float> past((size_t) (t - o));
+        for (int64_t i = 0; i < t - o; i++) past[(size_t) i] = mask[(size_t) (i * t + i + o)] != 0.0f;
+        if (std::find(past.begin(), past.end(), 1.0f) == past.end()) continue;
+        tap_masks.resize((size_t) o + 1);
+        tap_masks[(size_t) o] = g.input(past, 1, t - o);
+    }
+    return g.input(mask, t, t);
 }
 
 }  // namespace
@@ -172,7 +200,8 @@ ggml_tensor * Encoder::subsample(Graph & g, const std::vector<float> & features,
     for (int i = 1; i < sub_layers_; i++) {
         const std::string p = "sub.conv." + std::to_string(i);
         if (causal_subsampling_) x = ggml_pad_ext(ctx, x, 0, 0, before, after, before, after, 0, 0);
-        x = ggml_add(ctx, depthwise(ctx, x, m_.tensor(p + ".dw.weight"), 2, pad, pad), m_.tensor(p + ".dw.bias"));
+        ggml_tensor * kernel = depthwise_kernel(ctx, m_.tensor(p + ".dw.weight"));
+        x = ggml_add(ctx, depthwise(ctx, x, kernel, 2, pad, pad), m_.tensor(p + ".dw.bias"));
         const int64_t w = x->ne[1], h = x->ne[2];
         x = ggml_reshape_3d(ctx, ggml_relu(ctx, linear(ctx, ggml_reshape_2d(ctx, x, c, w * h), p + ".pw", true)), c, w, h);
     }
@@ -269,7 +298,7 @@ ggml_tensor * Encoder::attention(Graph & g, ggml_tensor * x, const AttentionInpu
     ggml_tensor * bd = mul_mat(ctx, p, qv);
     bd = ggml_view_3d(ctx, bd, t, t, heads_, (size_t) (2 * t - 2) * sizeof(float), bd->nb[2], (size_t) (t - 1) * sizeof(float));
     ggml_tensor * scores = ggml_add(ctx, ac, bd);
-    ggml_tensor * weights = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f / std::sqrt((float) dk), 0.0f);
+    ggml_tensor * weights = ggml_soft_max_ext(ctx, scores, in.mask, 1.0f / std::sqrt((float) dk), 0.0f);
 
     // [d_k, heads, T] to [T, d_k, heads], so that the product contracts over the keys.
     ggml_tensor * vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
@@ -417,30 +446,51 @@ ggml_tensor * Encoder::chunk_attention(Graph & g, ggml_tensor * x, const Attenti
  * frames replace. The depthwise convolution takes [channels, T] as it is, an image one row high with the padding of its
  * width, rather than transposed for ggml_ssm_conv() and padded by two concatenations, which copy it three times.
  */
-ggml_tensor * Encoder::convolution(Graph & g, ggml_tensor * x, const std::string & name, ggml_tensor * cache) const {
+ggml_tensor * Encoder::convolution(Graph & g, ggml_tensor * x, const std::string & name, ggml_tensor * cache,
+                                   const std::vector<ggml_tensor *> & tap_masks) const {
     ggml_context * ctx = g.ctx();
     const int64_t t = x->ne[1];
     ggml_tensor * h = layer_norm(ctx, x, name + "_norm");
     h = ggml_mul(ctx, linear(ctx, h, name + "_pw1_a", use_bias_), ggml_sigmoid(ctx, linear(ctx, h, name + "_pw1_gate", use_bias_)));
-    ggml_tensor * kernel = ggml_reshape_4d(ctx, m_.tensor(name + "_dw.weight"), conv_kernel_, 1, 1, d_model_);
+    ggml_tensor * kernel = depthwise_kernel(ctx, ggml_reshape_4d(ctx, m_.tensor(name + "_dw.weight"), conv_kernel_, 1, 1, d_model_));
     int pad = conv_before_;
     if (cache) {
         h = ggml_concat(ctx, cache, h, 1);
         g.copy(ggml_view_2d(ctx, h, d_model_, conv_before_, h->nb[1], (size_t) t * h->nb[1]), cache);
         pad = 0;
     }
+    ggml_tensor * glu = h;
     h = ggml_reshape_2d(ctx, depthwise(ctx, ggml_reshape_3d(ctx, h, d_model_, h->ne[1], 1), kernel, 1, pad, 0), d_model_, t);
+    // Subtract only the taps past each frame's visible end, before the folded batch norm's bias.
+    for (size_t o = 1; o < tap_masks.size(); o++) {
+        if (!tap_masks[o]) continue;
+        ggml_tensor * shifted = ggml_view_2d(ctx, glu, d_model_, t - (int64_t) o, glu->nb[1], o * glu->nb[1]);
+        ggml_tensor * tap = ggml_view_1d(ctx, kernel, d_model_, (conv_before_ + o) * kernel->nb[0]);
+        ggml_tensor * past = ggml_mul(ctx, ggml_mul(ctx, shifted, tap), tap_masks[o]);
+        h = ggml_sub(ctx, h, ggml_pad(ctx, past, 0, (int) o, 0, 0));
+    }
     if (!conv_layer_norm_ || use_bias_) h = ggml_add(ctx, h, m_.tensor(name + "_dw.bias"));
     if (conv_layer_norm_) h = layer_norm(ctx, h, name + "_dw_norm");
     h = ggml_silu(ctx, h);
     return ggml_add(ctx, x, linear(ctx, h, name + "_pw2", use_bias_));
 }
 
-ggml_tensor * Encoder::conformer(Graph & g, ggml_tensor * x, EncoderCaches * caches, EncoderStages * stages) const {
+ggml_tensor * Encoder::conformer(Graph & g, ggml_tensor * x, EncoderCaches * caches, EncoderStages * stages,
+                                const std::vector<float> & voiceprint, const HaasWindow * window) const {
     ggml_context * ctx = g.ctx();
     const int64_t t = x->ne[1];
     if (xscale_ != 1.0f) x = ggml_scale(ctx, x, xscale_);
-    const AttentionInputs in = attention_inputs(g, caches ? caches->valid + t : t);
+    if (!voiceprint.empty()) {
+        ggml_tensor * weight = m_.tensor("encoder.film.weight");
+        ggml_tensor * film = mul_mat_f32_activations(ctx, weight, g.input(voiceprint, weight->ne[0]));
+        film = ggml_add(ctx, film, m_.tensor("encoder.film.bias"));
+        ggml_tensor * gamma = ggml_view_1d(ctx, film, d_model_, 0);
+        ggml_tensor * beta = ggml_view_1d(ctx, film, d_model_, d_model_ * sizeof(float));
+        x = ggml_add(ctx, ggml_add(ctx, x, ggml_mul(ctx, x, gamma)), beta);
+    }
+    AttentionInputs in = attention_inputs(g, caches ? caches->valid + t : t);
+    std::vector<ggml_tensor *> tap_masks;
+    if (window) in.mask = window_mask(g, t, *window, conv_kernel_ - 1 - conv_before_, tap_masks);
 
     // ConformerLayer.forward() (conformer_modules.py): a half-step feed-forward, attention, convolution, another
     // half-step feed-forward, each on a pre-norm residual, and a final norm.
@@ -448,7 +498,7 @@ ggml_tensor * Encoder::conformer(Graph & g, ggml_tensor * x, EncoderCaches * cac
         const std::string p = "blk." + std::to_string(l) + ".";
         x = feed_forward(ctx, x, p + "ff1");
         x = caches ? chunk_attention(g, x, in, *caches, l) : attention(g, x, in, p + "attn");
-        x = convolution(g, x, p + "conv", caches ? caches->convolution(l) : nullptr);
+        x = convolution(g, x, p + "conv", caches ? caches->convolution(l) : nullptr, tap_masks);
         x = feed_forward(ctx, x, p + "ff2");
         x = layer_norm(ctx, x, p + "out_norm");
         if (stages) stages->layers.push_back(x);
@@ -456,11 +506,13 @@ ggml_tensor * Encoder::conformer(Graph & g, ggml_tensor * x, EncoderCaches * cac
     return x;
 }
 
-ggml_tensor * Encoder::build(Graph & g, const std::vector<float> & features, int64_t frames, EncoderStages * stages) const {
+ggml_tensor * Encoder::build(Graph & g, const std::vector<float> & features, int64_t frames, EncoderStages * stages,
+                            const std::vector<float> & voiceprint, const HaasWindow * window) const {
     if (chunked_) throw std::logic_error("a streaming encoder runs chunk by chunk with build_chunk()");
+    if (window && local_) throw std::logic_error("a Haas streaming window requires full-context attention");
     ggml_tensor * x = subsample(g, features, frames);
     if (stages) stages->subsampled = x;
-    return conformer(g, x, nullptr, stages);
+    return conformer(g, x, nullptr, stages, voiceprint, window);
 }
 
 ggml_tensor * Encoder::build_chunk(Graph & g, const std::vector<float> & features, const ChunkInput & chunk, EncoderCaches & caches,
@@ -475,7 +527,7 @@ ggml_tensor * Encoder::build_chunk(Graph & g, const std::vector<float> & feature
     ggml_tensor * x = subsample(g, input, frames);
     x = ggml_view_2d(ctx, x, d_model_, x->ne[1] - chunk.drop, x->nb[1], (size_t) chunk.drop * x->nb[1]);
     if (stages) stages->subsampled = x;
-    x = conformer(g, x, &caches, stages);
+    x = conformer(g, x, &caches, stages, {}, nullptr);
     caches.valid = std::min<int64_t>(context_, caches.valid + x->ne[1]);
     return x;
 }

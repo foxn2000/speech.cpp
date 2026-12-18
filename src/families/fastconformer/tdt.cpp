@@ -28,17 +28,12 @@ TdtDecoder::TdtDecoder(const ModelFile & m, const PredictionNetwork & prediction
       max_symbols_(m.u32("fastconformer.decoder.tdt.max_symbols")) {}
 
 Decoding TdtDecoder::decode(const std::vector<float> & projected, ggml_backend_t backend, const DecodingProgress & progress) const {
-    return run(projected, backend, progress, nullptr);
+    return decode(projected, backend, progress, -1);
 }
 
 Decoding TdtDecoder::decode(const std::vector<float> & projected, ggml_backend_t backend, const DecodingProgress & progress,
-                            const Boost & boost) const {
-    if (boost.tree.vocab_size() != blank_) throw std::logic_error("the boosting tree's vocabulary is not the model's");
-    return run(projected, backend, progress, &boost);
-}
-
-Decoding TdtDecoder::run(const std::vector<float> & projected, ggml_backend_t backend, const DecodingProgress & progress,
-                         const Boost * boost) const {
+                            int mode, const Boost * boost) const {
+    if (boost && boost->tree.vocab_size() != blank_) throw std::logic_error("the boosting tree's vocabulary is not the model's");
     const int hidden = joint_.hidden();
     const int64_t frames = (int64_t) (projected.size() / (size_t) hidden);
     auto frame = [&](int64_t t) {
@@ -46,7 +41,7 @@ Decoding TdtDecoder::run(const std::vector<float> & projected, ggml_backend_t ba
     };
     // The step's graph and the joint's alone keep an allocator each, so that neither is planned again when the
     // other runs.
-    DecoderStep step(prediction_, joint_, backend, 1);
+    DecoderStep step(prediction_, joint_, backend, 1, mode);
     const Allocator joint_allocator = new_allocator(backend);
 
     // The tree's bonus of each token from its state, which the tokens emitted so far reached, and the state each leads to.

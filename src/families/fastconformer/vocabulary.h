@@ -39,9 +39,9 @@ public:
      * strength `alpha`. Written forms and readings are stripped of whitespace and put in NFC, and readings that are empty
      * or the written form are dropped. The entries of one written form make one word, and of two written forms that NFC
      * makes one, the later's readings replace the earlier's. An entry without a written form, or not in UTF-8, is an
-     * Error.
+     * Error. Haas-ja-v1.5 also accepts Japanese separators and reduces the default boost for long lists.
      */
-    Vocabulary(const std::vector<std::string> & entries, float alpha);
+    Vocabulary(const std::vector<std::string> & entries, float alpha, bool japanese_separators = false, bool adaptive = false);
 
     /** The words in the order their entries first give them. */
     const std::vector<VocabularyWord> & words() const { return words_; }

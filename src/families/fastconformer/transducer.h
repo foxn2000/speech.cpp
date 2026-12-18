@@ -65,10 +65,11 @@ public:
     /** The state before the first label: zeros, as NeMo's LSTM and fla's KDA layers start when they are given none. */
     PredictionState initial_state() const { return PredictionState((size_t) layers_->state_size(), 0.0f); }
 
-    Step build(Graph & g, int32_t label, const PredictionState & state) const;
+    /** Haas adds row `mode` of pred.mode to each embedding, including the initial blank. The default -1 adds nothing. */
+    Step build(Graph & g, int32_t label, const PredictionState & state, int mode = -1) const;
 
     /** Builds a step from tensor inputs so that a decoder can reuse its graph for subsequent labels. */
-    Step build(Graph & g, ggml_tensor * label, ggml_tensor * state) const;
+    Step build(Graph & g, ggml_tensor * label, ggml_tensor * state, int mode = -1) const;
 
     /** The next state of a step that has been computed. */
     static PredictionState read_state(const Step & step) { return Graph::read(step.state); }

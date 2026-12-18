@@ -25,13 +25,11 @@ public:
 
     Decoding decode(const std::vector<float> & projected, ggml_backend_t backend, const DecodingProgress & progress) const override;
     Decoding decode(const std::vector<float> & projected, ggml_backend_t backend, const DecodingProgress & progress,
-                    const Boost & boost) const override;
+                    int mode, const Boost * boost = nullptr) const override;
 
     int blank() const override { return blank_; }
 
 private:
-    Decoding run(const std::vector<float> & projected, ggml_backend_t backend, const DecodingProgress & progress, const Boost * boost) const;
-
     const PredictionNetwork & prediction_;
     const Joint & joint_;
     int blank_;

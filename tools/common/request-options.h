@@ -19,6 +19,9 @@ using OptionValue = std::variant<std::string, int64_t, double, bool>;
 struct RequestOption {
     speech_option option;
     OptionValue value;
+
+    /** A speaker's enrollment must stay out of logs, model defaults and session events. */
+    bool sensitive() const { return option == SPEECH_OPT_VOICEPRINT; }
 };
 
 /** Every option the library knows, in the order of the vocabulary. */

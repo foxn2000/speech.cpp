@@ -403,7 +403,7 @@ it concerns (an option's name, `text`, `audio`, `device`, `threads`, `name`, `pa
   may be read from any thread. Separate models are independent.
 - **Versions.** `speech_version()` gives the release the library was built from (`"0.19.0"`). `SPEECH_API_VERSION_MAJOR`
   and `SPEECH_API_VERSION_MINOR`, and `speech_api_version_major()` and `speech_api_version_minor()` for a caller that
-  loads the library at run time, give the API's version, 4.5. The major rises when a declaration changes in a way an
+  loads the library at run time, give the API's version, 4.8. The major rises when a declaration changes in a way an
   existing caller notices, and the minor when a function, an option or an enum value is added; the header says the
   version that added each. A program built against M.m runs against a library of the same major version and a minor
   version of m or more. The shared library's SOVERSION is the major version (`libspeech.4.dylib`, `libspeech.so.4`).
@@ -446,7 +446,9 @@ Each model takes some of them, with ranges and defaults from its file, and `spee
 | `persona`, `name`, `gender`, `backchannel`, `other_name`, `relationship`, `situation` | string | none | [Haru](models/haru.md#the-character-card): the fields of its character card, written in the request's language; `gender` and `backchannel` take the model's choices |
 | `guidance_scale`, `eop_bias`, `speak_first` | float, float, bool | none | [Haru](models/haru.md#options) |
 | `chunk_size_ms` | int | none | [Nemotron 3.5 ASR Streaming](models/nemotron-asr-streaming.md#streaming) |
-| `transcript_mode` | string | none | [Cohere Transcribe](models/cohere-transcribe.md#options) |
+| `transcript_mode` | string | none | [Cohere Transcribe](models/cohere-transcribe.md#options), [Haas-ja-v1.5](models/haas.md#haas-ja-v15) |
+| `voiceprint` | string | `""` | [Haas-ja-v1.5](models/haas.md#haas-ja-v15), the 768 bytes of a voiceprint in standard base64 |
+| `streaming`, `chunk_len`, `chunk_right_context` | bool, int, int | false for `streaming` | [Haas-ja-v1.5](models/haas.md#haas-ja-v15) |
 
 - A value at an option's neutral value is accepted by every model. Any other value of an option a model does not take is
   `unsupported`. An option whose neutral value is "none" has none.

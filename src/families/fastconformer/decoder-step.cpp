@@ -4,13 +4,13 @@
 
 namespace fastconformer {
 
-DecoderStep::DecoderStep(const PredictionNetwork & prediction, const Joint & joint, ggml_backend_t backend, int64_t frames)
+DecoderStep::DecoderStep(const PredictionNetwork & prediction, const Joint & joint, ggml_backend_t backend, int64_t frames, int mode)
     : backend_(backend), allocator_(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)), ggml_gallocr_free) {
     if (!allocator_) throw Error(Fault::OutOfMemory, "cannot create a graph allocator");
     label_ = graph_.input(std::vector<int32_t>{0}, 1);
     state_ = graph_.input(prediction.initial_state(), prediction.state_size());
     frames_ = graph_.input(std::vector<float>((size_t) (joint.hidden() * frames)), joint.hidden(), frames);
-    step_ = prediction.build(graph_, label_, state_);
+    step_ = prediction.build(graph_, label_, state_, mode);
     predicted_ = joint.project_prediction(graph_.ctx(), step_.output);
     logits_ = joint.build(graph_.ctx(), frames_, predicted_);
     graph_.output(logits_);

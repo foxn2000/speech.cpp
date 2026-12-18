@@ -665,7 +665,7 @@ static int check_loaded(speech_model * model, const char * model_path, const cha
         } else if (streaming) {
             texts[d] = meta_member(folder, "text_stripped");
         } else if ((mode = meta_member(dumps[d], "transcript_mode"))) {
-            // A dump of reference/cohere-transcribe/dump.py: its language, forced or null for auto, and its mode.
+            // Cohere Transcribe can force a language. Haas only sets the transcript mode.
             forced = meta_member(dumps[d], "language");
             asked.language = forced;
             asked.transcript_mode = mode;
@@ -780,8 +780,10 @@ static int check_loaded(speech_model * model, const char * model_path, const cha
             char file[4096 + 16];
             snprintf(file, sizeof file, "%s/%s/text.txt", dumps[d], other ? decoding : ".");
             char * want = streaming ? meta_member(folder, "text_stripped") : read_whole(file, &text_size);
-            const Asked asked = {timestamps, NULL, NULL, decoding, !decode_on_cpu};
-            if (!want || recognize(model, audio[d], n, rate, asked, NULL, &text, NULL, NULL) != SPEECH_OK) {
+            Asked alternate = asked;
+            alternate.decoding = decoding;
+            alternate.decode_on_cpu = !decode_on_cpu;
+            if (!want || recognize(model, audio[d], n, rate, alternate, NULL, &text, NULL, NULL) != SPEECH_OK) {
                 fprintf(stderr, "FAIL: %s: no %s, or the audio cannot be recognized with decode_on_cpu %s\n", dumps[d], file,
                         decode_on_cpu ? "false" : "true");
                 return 1;

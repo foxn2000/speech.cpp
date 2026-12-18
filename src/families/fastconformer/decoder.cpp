@@ -59,8 +59,11 @@ std::unique_ptr<Decoder> make_decoder(const ModelFile & m, const PredictionNetwo
     throw std::logic_error("a FastConformer model with a " + kind + " decoder has no transducer decoding named " + name);
 }
 
-Decoding Decoder::decode(const std::vector<float> &, ggml_backend_t, const DecodingProgress &, const Boost &) const {
-    throw std::logic_error("this decoding boosts no words");
+Decoding Decoder::decode(const std::vector<float> & projected, ggml_backend_t backend, const DecodingProgress & progress,
+                         int mode, const Boost * boost) const {
+    if (mode != -1) throw std::logic_error("this decoding takes no prediction mode");
+    if (boost) throw std::logic_error("this decoding boosts no words");
+    return decode(projected, backend, progress);
 }
 
 int first_argmax(const float * v, int n) {

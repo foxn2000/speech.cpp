@@ -9,7 +9,7 @@ namespace fastconformer {
 /** A fixed-shape prediction and joint graph, reused with new labels, prediction states and encoder frames. */
 class DecoderStep {
 public:
-    DecoderStep(const PredictionNetwork & prediction, const Joint & joint, ggml_backend_t backend, int64_t frames);
+    DecoderStep(const PredictionNetwork & prediction, const Joint & joint, ggml_backend_t backend, int64_t frames, int mode = -1);
 
     /** Computes the next prediction and the joint at each of the given projected encoder frames. */
     void compute(int32_t label, const PredictionState & state, const std::vector<float> & frames);
