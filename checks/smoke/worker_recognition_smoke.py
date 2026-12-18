@@ -30,6 +30,7 @@ usage: python3 checks/smoke/worker_recognition_smoke.py <speech> <model.gguf> <d
 import array
 import base64
 import os
+import struct
 import sys
 import time
 
@@ -135,6 +136,25 @@ for d in dumps:
 by_length = sorted((n for n in audio if want_text.get(n)), key=lambda n: len(audio[n]))
 first, last = by_length[0], by_length[-1]
 short_pcm, short_text, short_languages = audio[first], want_text[first], want_langs[first]
+
+if "voiceprint" in options:
+    for case, value in (("path", "@speaker.f32"), ("short", "YQ=="), ("zero", "A" * 1024),
+                        ("nan", base64.b64encode(struct.pack("<192f", float("nan"), *([0.0] * 191))).decode())):
+        send_audio(case, short_pcm, voiceprint=value)
+        expect_error(case, "invalid_argument", "voiceprint", f"a {case} voiceprint")
+    send_audio("offline-window", short_pcm, streaming=False, chunk_len=2)
+    expect_error("offline-window", "invalid_argument", "chunk_len", "a window without streaming")
+    unit = base64.b64encode(struct.pack("<192f", 1.0, *([0.0] * 191))).decode()
+    send_audio("focus", short_pcm, transcript_mode="intended", voiceprint=unit, keywords="Haas＝ハース、はーす")
+    assert w.terminal("focus", "end")["stop"] == "complete"
+    send_audio("after-focus", short_pcm)
+    assert w.terminal("after-focus", "end")["text"] == short_text
+    if "keywords_alpha" not in defaults:
+        words = "\n".join(["明日＝あした、あす", *[f"AAA{i}AAA" for i in range(499)]])
+        send_audio("adaptive", short_pcm, transcript_mode="intended", keywords=words)
+        adaptive = w.terminal("adaptive", "end")["text"]
+        send_audio("fixed", short_pcm, transcript_mode="intended", keywords=words, keywords_alpha=1.25)
+        assert w.terminal("fixed", "end")["text"] == adaptive
 
 # info reads the model's information alone, so it is answered while a recognition runs.
 send_audio("long", audio[last])

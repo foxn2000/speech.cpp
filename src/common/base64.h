@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <string>
 
-/** Standard base64 (RFC 4648, section 4) with padding, as the worker's chunks and the server's SSE events carry PCM. */
+/** Standard base64 (RFC 4648, section 4) with padding, used for PCM and voiceprints. */
 inline std::string base64(const uint8_t * data, size_t n) {
     static const char * table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;

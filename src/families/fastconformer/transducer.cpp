@@ -1,5 +1,6 @@
 #include "transducer.h"
 
+#include <stdexcept>
 #include <string>
 
 #include "kda.h"
@@ -86,14 +87,20 @@ bool quantized_decoding(const ModelFile & m) {
 PredictionNetwork::PredictionNetwork(const ModelFile & m)
     : m_(m), layers_(make_prediction_layers(m)), hidden_((int) m.tensor("pred.embed.weight")->ne[0]) {}
 
-PredictionNetwork::Step PredictionNetwork::build(Graph & g, int32_t label, const PredictionState & state) const {
-    return build(g, g.input(std::vector<int32_t>{label}, 1), g.input(state, (int64_t) state.size()));
+PredictionNetwork::Step PredictionNetwork::build(Graph & g, int32_t label, const PredictionState & state, int mode) const {
+    return build(g, g.input(std::vector<int32_t>{label}, 1), g.input(state, (int64_t) state.size()), mode);
 }
 
-PredictionNetwork::Step PredictionNetwork::build(Graph & g, ggml_tensor * label, ggml_tensor * state) const {
+PredictionNetwork::Step PredictionNetwork::build(Graph & g, ggml_tensor * label, ggml_tensor * state, int mode) const {
     ggml_context * ctx = g.ctx();
+    ggml_tensor * x = ggml_get_rows(ctx, m_.tensor("pred.embed.weight"), label);
+    if (mode != -1) {
+        ggml_tensor * modes = m_.tensor("pred.mode");
+        if (mode < 0 || mode >= modes->ne[1]) throw std::logic_error("prediction mode is outside pred.mode");
+        x = ggml_add(ctx, x, ggml_view_1d(ctx, modes, hidden_, (size_t) mode * modes->nb[1]));
+    }
     ggml_tensor * next = nullptr;
-    ggml_tensor * output = layers_->build(ctx, ggml_get_rows(ctx, m_.tensor("pred.embed.weight"), label), state, &next);
+    ggml_tensor * output = layers_->build(ctx, x, state, &next);
     return {output, next};
 }
 

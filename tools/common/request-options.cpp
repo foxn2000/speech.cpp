@@ -139,7 +139,14 @@ OptionValue option_from_json(speech_option option, const JsonValue & value) {
 void apply_options(speech_request * request, const std::vector<RequestOption> & options) {
     for (const RequestOption & o : options) {
         switch (o.value.index()) {
-            case 0: check(speech_request_set_string(request, o.option, std::get<std::string>(o.value).c_str())); break;
+            case 0: {
+                const auto & text = std::get<std::string>(o.value);
+                if (o.option == SPEECH_OPT_VOICEPRINT && text.find('\0') != std::string::npos) {
+                    throw Failure("invalid_argument", "voiceprint", "a voiceprint must be base64 without embedded NUL bytes");
+                }
+                check(speech_request_set_string(request, o.option, text.c_str()));
+                break;
+            }
             case 1: check(speech_request_set_int(request, o.option, std::get<int64_t>(o.value))); break;
             case 2: check(speech_request_set_float(request, o.option, std::get<double>(o.value))); break;
             default: check(speech_request_set_bool(request, o.option, std::get<bool>(o.value) ? 1 : 0)); break;
@@ -157,6 +164,10 @@ std::string options_text(const std::vector<RequestOption> & options) {
     for (const RequestOption & o : options) {
         if (!out.empty()) out += " ";
         out += option_flag(o.option);
+        if (o.sensitive()) {
+            out += " [redacted]";
+            continue;
+        }
         switch (o.value.index()) {
             case 0: out += " " + json_string(std::get<std::string>(o.value)); break;
             case 1: out += " " + std::to_string(std::get<int64_t>(o.value)); break;
@@ -170,6 +181,7 @@ std::string options_text(const std::vector<RequestOption> & options) {
 std::string options_json(const std::vector<RequestOption> & options) {
     std::string out = "{";
     for (const RequestOption & o : options) {
+        if (o.sensitive()) continue;
         if (out.size() > 1) out += ",";
         out += json_string(speech_option_name(o.option)) + ":";
         switch (o.value.index()) {

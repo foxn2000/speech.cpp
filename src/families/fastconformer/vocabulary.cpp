@@ -1,6 +1,7 @@
 #include "vocabulary.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -118,12 +119,12 @@ struct Word {
 };
 
 /** The readings of each written form of `entries`, stripped, in the order the forms first come (Vocabulary.parse()). */
-std::vector<Word> parsed(const std::vector<std::string> & entries) {
+std::vector<Word> parsed(const std::vector<std::string> & entries, bool japanese_separators) {
     std::vector<Word> words;
     std::map<Text, size_t> word_at;
     for (const std::string & entry : entries) {
         const Text e = word_code_points(entry);
-        const auto equals = std::find(e.begin(), e.end(), (uint32_t) '=');
+        const auto equals = std::find_if(e.begin(), e.end(), [&](uint32_t c) { return c == '=' || (japanese_separators && c == 0xff1d); });
         const Text written = strip(Text(e.begin(), equals));
         if (written.empty()) {
             throw Error(Fault::InvalidArgument,
@@ -135,7 +136,7 @@ std::vector<Word> parsed(const std::vector<std::string> & entries) {
         // str.split(","): what follows the "=" is one empty reading where nothing does.
         Text reading;
         for (auto c = equals == e.end() ? e.end() : equals + 1; c != e.end(); ++c) {
-            if (*c == ',') {
+            if (*c == ',' || (japanese_separators && (*c == 0x3001 || *c == 0xff0c))) {
                 readings.push_back(reading);
                 reading.clear();
             } else {
@@ -188,8 +189,15 @@ Vocabulary::Form Vocabulary::form(const Text & spelling, const std::string & wri
     return f;
 }
 
-Vocabulary::Vocabulary(const std::vector<std::string> & entries, float alpha) : alpha_(alpha) {
-    const std::vector<Word> words = cleaned(parsed(entries));
+Vocabulary::Vocabulary(const std::vector<std::string> & entries, float alpha, bool japanese_separators, bool adaptive) : alpha_(alpha) {
+    const std::vector<Word> words = cleaned(parsed(entries, japanese_separators));
+    // Haas-ja-v1.5 reduces the default boost in log space, counting distinct written forms after normalization.
+    constexpr size_t full = 20, floor = 500;
+    constexpr double reduction = 0.75;
+    if (adaptive && words.size() > full) {
+        const double t = std::log((double) std::min(words.size(), floor) / full) / std::log((double) floor / full);
+        alpha_ = (float) (std::round((alpha - reduction * t) * 100) / 100);
+    }
     std::vector<Text> spellings;
     for (const Word & word : words) {
         VocabularyWord w{encode_utf8(word.text), {}};

@@ -28,6 +28,11 @@ struct ChunkInput {
     int64_t start = 0, cached = 0, fresh = 0, drop = 0;
 };
 
+/** Haas's streaming window in encoder frames. The chunk to decode starts at `offset` in the buffer. */
+struct HaasWindow {
+    int left = 0, chunk = 0, right = 0, offset = 0;
+};
+
 /**
  * The caches a cache-aware streaming encoder carries from one chunk into the next, on the encoder's backend: for each
  * layer the last inputs of its attention after the layer norm, as many as the left context, and the last inputs of
@@ -73,8 +78,12 @@ public:
     Encoder(const ModelFile & m, ggml_backend_t backend);
     ~Encoder();
 
-    /** The encoder's output for `features` ([frames, mels] row-major), [d_model, subsampled_frames(frames)]. */
-    ggml_tensor * build(Graph & g, const std::vector<float> & features, int64_t frames, EncoderStages * stages = nullptr) const;
+    /**
+     * The encoder's output for `features` ([frames, mels] row-major), [d_model, subsampled_frames(frames)].
+     * Haas can condition the first layer on a unit voiceprint and restrict every layer to a streaming window.
+     */
+    ggml_tensor * build(Graph & g, const std::vector<float> & features, int64_t frames, EncoderStages * stages = nullptr,
+                        const std::vector<float> & voiceprint = {}, const HaasWindow * window = nullptr) const;
 
     /**
      * A streaming encoder's output for one chunk of `features` ([frames, mels] row-major) as `chunk` cuts it, its
@@ -113,9 +122,10 @@ private:
     /** The subsampling of `frames` frames of features, [mels, frames] in ggml order. */
     ggml_tensor * subsample(Graph & g, const std::vector<float> & features, int64_t frames) const;
     /** The layers on the scaled subsampling's output, with build()'s attention inputs or, for a chunk, its caches. */
-    ggml_tensor * conformer(Graph & g, ggml_tensor * x, EncoderCaches * caches, EncoderStages * stages) const;
+    ggml_tensor * conformer(Graph & g, ggml_tensor * x, EncoderCaches * caches, EncoderStages * stages,
+                            const std::vector<float> & voiceprint, const HaasWindow * window) const;
     ggml_tensor * feed_forward(ggml_context * ctx, ggml_tensor * x, const std::string & name) const;
-    /** The inputs every layer's attention shares: the positional encodings and, for local attention, its mask. */
+    /** The positional encodings and the mask for local or windowed attention, shared by every layer. */
     struct AttentionInputs {
         ggml_tensor * pos;
         ggml_tensor * mask;
@@ -126,7 +136,8 @@ private:
     ggml_tensor * local_attention(Graph & g, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, const AttentionInputs & in,
                                   const std::string & name) const;
     /** The convolution module; with `cache`, a causal one whose frames before its input the cache holds. */
-    ggml_tensor * convolution(Graph & g, ggml_tensor * x, const std::string & name, ggml_tensor * cache) const;
+    ggml_tensor * convolution(Graph & g, ggml_tensor * x, const std::string & name, ggml_tensor * cache,
+                              const std::vector<ggml_tensor *> & tap_masks) const;
 
     /** The projections of attention's fixed positions, shared by every utterance. */
     struct Positions;

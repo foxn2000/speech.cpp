@@ -61,6 +61,9 @@ which one to start with:
 
 ## Names
 
+For [Haas-ja-v1.5](models/haas.md#haas-ja-v15), download the [GGUF](https://huggingface.co/Holy-fox/haas-ja-v1.5-GGUF)
+and give its local path. The public catalog lists the v1.0 models.
+
 Every subcommand that takes a model takes a file's path, which ends in `.gguf`, or `NAME[:TYPE]`:
 
 - NAME is a name of the catalog, or the Hugging Face repository of its files.
@@ -151,6 +154,7 @@ speech.cpp is under the MIT License. The weights are their authors', under these
 | `reazonspeech-v2` | reazon-research | Apache License 2.0 |
 | `parakeet-tdt_ctc-0.6b-ja`, `parakeet-tdt-0.6b-v3` | NVIDIA | CC-BY-4.0 |
 | `haas-ja-v1.0` | Third Intelligence | Apache License 2.0 |
+| Haas-ja-v1.5 | Third Intelligence | Apache License 2.0 |
 | `parakeet-tdt_ctc-0.6b-ja-dialogue` | DeNA, from NVIDIA's model | CC-BY-4.0 |
 | `haas-ja-v1.0-dialogue` | DeNA, from Third Intelligence's model | Apache License 2.0 |
 | `nemotron-3.5-asr-streaming-0.6b`, `nemotron-3.5-transcribe`, `nemotron-3-diarization`, `re-use`, `re-use-laughter` | NVIDIA | OpenMDW License Agreement 1.1 |

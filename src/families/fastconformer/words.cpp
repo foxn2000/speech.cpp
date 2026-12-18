@@ -121,17 +121,17 @@ BoostingTree WordsModel::tree(const Vocabulary & vocabulary) const {
 
 WordsText WordsModel::recognize(Recognizer & recognizer, const Vocabulary & vocabulary, bool guard, const std::vector<float> & samples,
                                 const std::vector<float> & projected, const std::string & name, DecodeOn on,
-                                const DecodingProgress & progress) const {
+                                const DecodingProgress & progress, int mode) const {
     const Detokenizer & detokenizer = recognizer.detokenizer();
     WordsText out;
-    const Decoding plain = recognizer.decoding(projected, name, on, [&](double done) { return !progress || progress(done / 2); });
+    const Decoding plain = recognizer.decoding(projected, name, on, [&](double done) { return !progress || progress(done / 2); }, mode);
     out.plain = strip(detokenizer.text(plain.ids));
     out.speech = has_speech(samples, speech_rms_, (size_t) speech_frame_);
     std::string text = out.plain;
     if (out.speech) {
         const BoostingTree boosting = tree(vocabulary);
         const Decoding boosted = recognizer.decoding(projected, name, on, [&](double done) { return !progress || progress((1 + done) / 2); },
-                                                     Boost{boosting, vocabulary.alpha()});
+                                                     Boost{boosting, vocabulary.alpha()}, mode);
         out.boosted = strip(detokenizer.text(boosted.ids));
         if (out.boosted != out.plain) text = guard ? guarded(out.plain, out.boosted, vocabulary) : out.boosted;
     }

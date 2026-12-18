@@ -83,12 +83,40 @@ ggml_tensor * Recognizer::project(ggml_context * ctx, ggml_tensor * encoded) con
     return device_ ? device_->joint.project_encoder(ctx, encoded) : ctc_->build(ctx, encoded);
 }
 
-std::vector<float> Recognizer::encode(const std::vector<float> & features, int64_t frames) {
+std::vector<float> Recognizer::encode(const std::vector<float> & features, int64_t frames, const std::vector<float> & voiceprint,
+                                      const HaasWindow * window) {
     Graph g;
-    ggml_tensor * out = project(g.ctx(), encoder_.build(g, features, frames));
+    ggml_tensor * out = project(g.ctx(), encoder_.build(g, features, frames, nullptr, voiceprint, window));
     g.output(out);
     g.compute(backend_, allocr_);
     return Graph::read(out);
+}
+
+std::vector<float> Recognizer::encode_windows(const std::vector<float> & samples, HaasWindow window, const std::vector<float> & voiceprint,
+                                              const DecodingProgress & progress) {
+    if (window.chunk <= 0 || window.left < 0 || window.right < 0) throw std::logic_error("invalid Haas streaming window");
+    const size_t hop = (size_t) frontend_.hop_length();
+    const size_t frame = hop * encoder_.subsampling_factor();
+    const size_t width = (size_t) joint().hidden();
+    const size_t left = frame * window.left, step = frame * window.chunk, ahead = frame * window.right;
+    std::vector<float> out;
+    out.reserve((samples.size() / frame + 1) * width);
+    for (size_t decoded = 0; decoded < samples.size(); decoded += step) {
+        if (progress && !progress((double) decoded / samples.size())) return {};
+        const size_t start = decoded > left ? decoded - left : 0;
+        const size_t end = std::min(samples.size(), decoded + step + ahead);
+        // Mel normalization includes both contexts and changes for every window, even on overlapping samples.
+        const std::vector<float> audio(samples.begin() + start, samples.begin() + end);
+        window.offset = (int) ((decoded - start) / frame);
+        const auto rows = encode(frontend_.features(audio), frontend_.frames(audio.size()), voiceprint, &window);
+        const size_t first = (size_t) window.offset * width;
+        // The last step flushes its lookahead too. A tail shorter than one mel hop may add no encoder frame.
+        const bool last = end == samples.size();
+        const size_t stop = last ? rows.size() : std::min(rows.size(), first + window.chunk * width);
+        if (first < stop) out.insert(out.end(), rows.begin() + first, rows.begin() + stop);
+        if (last) break;
+    }
+    return out;
 }
 
 std::vector<float> Recognizer::encode(const std::vector<float> & features, int64_t frames, const Streaming & streaming) {
@@ -276,17 +304,17 @@ Recognizer::OnCpu & Recognizer::cpu() {
 }
 
 Decoding Recognizer::decoding(const std::vector<float> & projected, const std::string & name, DecodeOn on,
-                              const DecodingProgress & progress) {
-    if (on == DecodeOn::Device || on_cpu_ || !device_) return decoder(name).decode(projected, backend_, progress);
+                              const DecodingProgress & progress, int mode) {
+    if (on == DecodeOn::Device || on_cpu_ || !device_) return decoder(name).decode(projected, backend_, progress, mode);
     OnCpu & copy = cpu();
-    return copy.transducer.decoder(name).decode(projected, copy.backend.get(), progress);
+    return copy.transducer.decoder(name).decode(projected, copy.backend.get(), progress, mode);
 }
 
 Decoding Recognizer::decoding(const std::vector<float> & projected, const std::string & name, DecodeOn on,
-                              const DecodingProgress & progress, const Boost & boost) {
-    if (on == DecodeOn::Device || on_cpu_ || !device_) return decoder(name).decode(projected, backend_, progress, boost);
+                              const DecodingProgress & progress, const Boost & boost, int mode) {
+    if (on == DecodeOn::Device || on_cpu_ || !device_) return decoder(name).decode(projected, backend_, progress, mode, &boost);
     OnCpu & copy = cpu();
-    return copy.transducer.decoder(name).decode(projected, copy.backend.get(), progress, boost);
+    return copy.transducer.decoder(name).decode(projected, copy.backend.get(), progress, mode, &boost);
 }
 
 std::vector<Segment> Recognizer::segments(const Decoding & decoding) const {

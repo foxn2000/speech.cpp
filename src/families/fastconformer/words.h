@@ -59,7 +59,8 @@ public:
      * set, with the words in their written forms. `progress` hears the two decodings in turn, as halves.
      */
     WordsText recognize(Recognizer & recognizer, const Vocabulary & vocabulary, bool guard, const std::vector<float> & samples,
-                        const std::vector<float> & projected, const std::string & name, DecodeOn on, const DecodingProgress & progress) const;
+                        const std::vector<float> & projected, const std::string & name, DecodeOn on, const DecodingProgress & progress,
+                        int mode = -1) const;
 
     float alpha() const { return alpha_; }
     float speech_rms() const { return speech_rms_; }

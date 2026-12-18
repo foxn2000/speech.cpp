@@ -6,6 +6,7 @@ and takes a custom vocabulary, and of DeNA's fine-tune of it for the replies of 
 
 | Name | Upstream | Languages | File |
 |---|---|---|---|
+| [Haas-ja-v1.5](#haas-ja-v15) | [Holy-fox/haas-ja-v1.5-GGUF](https://huggingface.co/Holy-fox/haas-ja-v1.5-GGUF) | ja, with punctuation | `Haas-616M-ja-v1.5-Q8_0.gguf`, 0.66 GB |
 | `haas-ja-v1.0` | [third-intelligence/Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0) | ja, with punctuation | `Haas-616M-ja-v1.0-Q8_0.gguf`, 0.66 GB |
 | `haas-ja-v1.0-dialogue` | [dena-ai/Haas-ja-v1.0-dialogue](https://huggingface.co/dena-ai/Haas-ja-v1.0-dialogue) | ja, with punctuation | `Haas-616M-ja-dialogue-v1.0-Q8_0.gguf`, 0.66 GB |
 
@@ -18,11 +19,46 @@ speech worker haas-ja-v1.0                                         # a recogniti
 speech serve haas-ja-v1.0                                          # POST /v1/audio/transcriptions
 ```
 
+## Haas-ja-v1.5
+
+Download the [Haas-ja-v1.5 GGUF](https://huggingface.co/Holy-fox/haas-ja-v1.5-GGUF) and pass its local
+path to a build of this fork with Haas-ja-v1.5 support.
+
+```sh
+hf download Holy-fox/haas-ja-v1.5-GGUF Haas-616M-ja-v1.5-Q8_0.gguf --local-dir models \
+    --revision e15adeb0457df44b70fa6b0d3dfcd61d1126b516
+model=models/Haas-616M-ja-v1.5-Q8_0.gguf
+speech asr "$model" talk.wav
+speech asr "$model" --transcript-mode intended talk.wav
+speech asr "$model" --streaming --chunk-len 2 --chunk-right-context 8 talk.wav
+speech asr "$model" --keywords "Haas=ハース" talk.wav
+```
+
+The default, `verbatim`, keeps fillers and repetitions. In `intended` mode the model itself can leave them out
+and correct false starts. Check the recording when the exact wording matters.
+
+To focus on one speaker, supply a voiceprint from a compatible speaker encoder. Save its unit vector as
+192 little-endian float32 values in a raw file.
+
+```sh
+speech asr "$model" --voiceprint @me.f32 --transcript-mode intended talk.wav
+```
+
+Keep the recording and voiceprint private. The command above reads the 768 bytes of `me.f32`.
+For the C API, encode those bytes in standard base64 without line breaks. Set
+`SPEECH_OPT_VOICEPRINT` and `SPEECH_OPT_TRANSCRIPT_MODE` with `speech_request_set_string()`. An empty voiceprint
+turns focus off. Other voices may still be heard, especially when they sound alike.
+
+With `streaming` on, the encoder hears a window at a time with up to 70 frames of past speech. It advances by
+`chunk_len` frames and looks ahead by `chunk_right_context` frames. Each frame is 80 ms. The default window
+needs 800 ms of audio for its first step. Shorter lookahead can cost accuracy. Each request starts a new sequence
+and returns the transcript when the request ends.
+
 ## What it does
 
 - Each model writes the text NeMo's `transcribe()` writes by default, with greedy decoding. Haas writes a rare
   character that its vocabulary lacks from its UTF-8 bytes, as its tokenizer does.
-- A request is recognized whole, however long. The models attend over the whole request, so their time and memory grow
+- By default the models attend over the whole request, so their time and memory grow
   with the square of its length.
 - A long stretch that holds several sentences loses whole sentences, as in NeMo itself. Recognize a long recording by
   the regions where someone speaks, with `--vad silero-vad` or the server's `chunking_strategy`.
@@ -38,7 +74,7 @@ Not supported: `transcribe_longform()` of Haas's Python package; recognize a lon
 
 ## A custom vocabulary
 
-Both Haas models take the custom vocabulary of Haas's Python package, Haas-ASR. You list names and terms the model
+The Haas models take the custom vocabulary of Haas's Python package, Haas-ASR. You list names and terms the model
 rarely heard in training in `keywords`, and it then recognizes them more often and writes them as given:
 
 - The decoding boosts each keyword's readings and written form. The text then writes each keyword it holds in its
@@ -60,14 +96,24 @@ use one.
 |---|---|---|
 | `language` | `auto` | `ja` or `auto`. The model is not told it; it is only checked |
 | `timestamps` | false | add the tokens and segments with their times in seconds. A segment ends at a full stop, a question mark or an exclamation mark. Refused with `keywords` |
-| `decode_on_cpu` | true for Q8_0 and K-quant files, false for F16 and F32 | for a model on a GPU, decode on the CPU (true) or on the GPU (false). A model on the CPU decodes there either way |
+| `decode_on_cpu` | true for v1.5 and for quantized v1.0 files | for a model on a GPU, decode on the CPU (true) or on the GPU (false). A model on the CPU decodes there either way |
+| `transcript_mode` | `verbatim` | v1.5 also takes `intended` to omit fillers and repetitions |
+| `voiceprint` | `""` | v1.5 follows the speaker of this unit vector of 192 little-endian float32 values in base64 |
+| `streaming` | false | v1.5 encodes successive windows of the request |
+| `chunk_len`, `chunk_right_context` | 2, 8 | with v1.5 streaming, advance by 1 to 13 frames and look ahead by 0 to 13 |
 | `keywords` | `""` | the custom vocabulary, one keyword a line: its written form, then `=` and the readings Haas would write for it, usually in kana (`Haas=ハース,ハウス`). A keyword Haas already writes as listed needs no readings (`AIモデル`) |
-| `keywords_alpha` | 2 | how strongly the keywords are boosted. Larger fixes more missed words and writes more words where they were not said |
+| `keywords_alpha` | 2 | how strongly the keywords are boosted. For v1.5 the default falls from 2 at 20 distinct words to 1.25 at 500. An explicit value overrides it |
 | `keywords_guard` | true | also decode without the keywords, and keep a change the keywords made only where it holds a whole keyword |
 
 ## Accuracy
 
-Every stage is checked against NeMo's tensors on utterances of FLEURS' test split, on an Apple M5:
+For v1.5 the F32 encoder, projection and decoder were checked against reference tensors.
+All 90 greedy tokens across four cases matched on CPU and Metal, including intended mode and an overlapping
+pair of voices with focus. The first eight recordings in the FLEURS Japanese test archive (90.90 s) gave six
+edits in 366 characters on all six weight types, after NFKC and removal of punctuation and whitespace.
+This small sample checks the conversion. It cannot establish equal accuracy across weight types.
+
+For v1.0 every stage is checked against NeMo's tensors on utterances of FLEURS' test split, on an Apple M5:
 
 | Check | Result |
 |---|---|

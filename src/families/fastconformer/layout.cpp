@@ -1,7 +1,9 @@
 #include "layout.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,6 +33,35 @@ constexpr int64_t kSubsamplingWidth = 3;
 
 void require(bool condition, const ModelFile & m, const std::string & what) {
     if (!condition) throw Error(Fault::File, m.path() + ": " + what + "; " + m.remedy());
+}
+
+/** Haas uses no prediction offset for the default mode, and one learned row per other mode. */
+void add_haas_v15(std::vector<TensorSpec> & tensors, const ModelFile & m, int64_t d, int64_t predicted) {
+    const std::string p = "fastconformer.";
+    const std::string mode = m.str(p + "modes.default");
+    const auto tags = m.str_array(p + "modes.tags");
+    std::set<std::string> modes = {mode};
+    require(!mode.empty() && !tags.empty(), m, "fastconformer.modes.default or fastconformer.modes.tags is empty");
+    for (const auto & tag : tags) {
+        require(!tag.empty() && modes.insert(tag).second, m, "fastconformer.modes.tags has an empty or repeated mode");
+    }
+    // The training contexts need not include the inference defaults. Haas-ja-v1.5 uses a right context of 8
+    // frames but trains with 0, 1, 3, 7 or 13.
+    const auto maximum = [&](const std::string & key, int minimum) {
+        const auto trained = m.i32_array(key + "s");
+        require(!trained.empty(), m, key + "s is empty");
+        const auto [lo, hi] = std::minmax_element(trained.begin(), trained.end());
+        const int64_t value = m.u32(key);
+        require(*lo >= minimum && *lo <= value && value <= *hi, m, key + " or its range is invalid");
+        return *hi;
+    };
+    const int64_t left = m.size(p + "unified.left");
+    require(left + maximum(p + "unified.chunk", 1) + maximum(p + "unified.right", 0) <= INT_MAX,
+            m, "fastconformer.unified window exceeds the frame index range");
+    const int dim = m.size(p + "speaker.embedding_dim");
+    add_block(tensors, "", {{"pred.mode", {predicted, (int64_t) tags.size()}, kF32},
+                            {"encoder.film.weight", {dim, 2 * d}, kF32},
+                            {"encoder.film.bias", {2 * d}, kF32}});
 }
 
 /** Reads every key of the layout, checks the ones that must agree, and names the tensors they call for. */
@@ -225,6 +256,11 @@ std::vector<TensorSpec> tensors(const ModelFile & m) {
                       {"attn_v.bias", {d}, kF32},      {"attn_out.bias", {d}, kF32},   {"conv_pw1_a.bias", {d}, kF32},
                       {"conv_pw1_gate.bias", {d}, kF32}, {"conv_pw2.bias", {d}, kF32}});
     }
+    if (m.boolean(p + "haas_v15")) {
+        require(tdt && kda && attention == "rel_pos" && !causal && locales.empty(), m,
+                "fastconformer.haas_v15 requires a KDA TDT with regular relative attention, symmetric subsampling and no language prompt");
+        add_haas_v15(t, m, d, predicted);
+    }
     if (ctc) return t;
     if (!kda) {
         // An LSTM layer's four gates, input, forget, cell and output, are stacked in its matrices and its summed biases.
@@ -255,7 +291,7 @@ std::vector<TensorSpec> tensors(const ModelFile & m) {
 }
 
 /**
- * Brings layouts 1 to 6 up. Layout 2 adds fastconformer.decoder.rnnt.max_symbols, the most tokens greedy RNN-T
+ * Brings layouts 1 to 7 up. Layout 2 adds fastconformer.decoder.rnnt.max_symbols, the most tokens greedy RNN-T
  * decoding emits on one frame: layout 1's converter took one RNN-T checkpoint, reazonspeech-nemo-v2, whose
  * decoding.greedy.max_symbols is 10. Layout 3 adds fastconformer.decoder.prediction, LSTM layers for every checkpoint
  * before it, and fastconformer.tokenizer.byte_pieces, which no tokenizer before it had: their converters refused byte
@@ -267,9 +303,10 @@ std::vector<TensorSpec> tensors(const ModelFile & m) {
  * file before it has, so that a file of layout 5 keeps every key it holds. Layout 7 adds the silence heard on either
  * side of the audio: half a second for reazonspeech-nemo-v2, whose package pads its audio so (PAD_SECONDS in
  * pkg/nemo-asr/src/decode.py of reazon-research/ReazonSpeech), and none for every other model, which NeMo's
- * transcribe() hears as it is.
+ * transcribe() hears as it is. Layout 8 adds the modes, speaker conditioning and streaming windows of Haas-ja-v1.5.
  */
 void upgrade(ModelFile & m) {
+    if (m.layout_version() < 8) m.upgrade_bool("fastconformer.haas_v15", false);
     if (m.layout_version() < 7) {
         const uint32_t rate = m.u32("speech.sample_rate");
         m.upgrade_u32("fastconformer.audio.edge_silence_samples", m.str("general.name") == "reazonspeech-nemo-v2" ? rate / 2 : 0);
@@ -294,7 +331,7 @@ void upgrade(ModelFile & m) {
 
 }  // namespace
 
-const Layout layout = {"fastconformer", 7,
+const Layout layout = {"fastconformer", 8,
                        "convert it again with reference/fastconformer/convert.py, or download it again from its Hugging Face "
                        "repository",
                        tensors, upgrade};
