@@ -35,15 +35,26 @@ param(
     if ($architecture -ne 'AMD64') {
         Stop-Install "the Windows release is for x64, and this machine is $architecture; build speech.cpp from source as its README says"
     }
-    # speech.exe links the Vulkan loader, which every GPU driver of NVIDIA, AMD and Intel installs; without it Windows
-    # refuses to start speech.exe with a dialog. A 32-bit process sees System32 through Sysnative.
-    $system = if ([Environment]::Is64BitProcess) { 'System32' } else { 'Sysnative' }
-    if (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot "$system\vulkan-1.dll"))) {
-        Stop-Install 'speech.exe needs the Vulkan loader, vulkan-1.dll, which the GPU driver of NVIDIA, AMD or Intel installs; install the GPU''s driver and run this again'
-    }
 
+    # The latest release is where GitHub's /releases/latest redirects, which needs no API and counts against no rate
+    # limit, as install.sh asks it. The redirect is read rather than followed, since Windows PowerShell 5.1 and
+    # PowerShell 7 report the address a followed request ended at in different properties.
     if (-not $Version) {
-        $Version = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repository/releases/latest").tag_name -replace '^v', ''
+        $latest = "https://github.com/$Repository/releases/latest"
+        try {
+            $request = [Net.WebRequest]::Create($latest)
+            $request.Method = 'HEAD'
+            $request.AllowAutoRedirect = $false
+            $response = $request.GetResponse()
+            $location = $response.Headers['Location']
+            $response.Close()
+        } catch {
+            Stop-Install "cannot reach github.com to find the latest release; check the network ($($_.Exception.Message))"
+        }
+        if ($location -notmatch '/releases/tag/v(\d+\.\d+\.\d+)$') {
+            Stop-Install "github.com sends $latest to `"$location`", which is no release's page; run this again later"
+        }
+        $Version = $Matches[1]
     }
     if ($Version -notmatch '^\d+\.\d+\.\d+$') {
         Stop-Install "`"$Version`" is not a release's version, such as 0.8.2"
@@ -81,7 +92,17 @@ param(
                 if ($fields.Count -eq 2 -and $fields[1].TrimStart('*') -eq $archive) { $expected = $fields[0].ToLowerInvariant() }
             }
             if (-not $expected) { Stop-Install "the release's SHA256SUMS lists no $archive" }
-            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $work $archive)).Hash.ToLowerInvariant()
+            # .NET rather than Get-FileHash: Windows PowerShell 5.1 that another program starts from PowerShell 7 inherits
+            # PowerShell 7's PSModulePath and loads PowerShell 7's Microsoft.PowerShell.Utility, where 5.1 finds no
+            # Get-FileHash.
+            $sha256 = [Security.Cryptography.SHA256]::Create()
+            $stream = [IO.File]::OpenRead((Join-Path $work $archive))
+            try {
+                $actual = ([BitConverter]::ToString($sha256.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+            } finally {
+                $stream.Dispose()
+                $sha256.Dispose()
+            }
             if ($actual -ne $expected) {
                 Stop-Install "the SHA-256 of $archive is $actual, not $expected as the release's SHA256SUMS says; nothing was installed"
             }

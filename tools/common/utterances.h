@@ -14,27 +14,33 @@
 
 #include "cancellation.h"
 #include "library.h"
+#include "regions.h"
 #include "request-options.h"
 #include "speakers.h"
 #include "transcript.h"
 
 // Utterance assembly: audio that arrives a piece at a time, at a rate given when the assembly starts, cut into
 // utterances, each recognized alone, as transcription by regions recognizes a whole recording. With a detection, the
-// utterances are the regions where someone speaks, which the detection gives sample for sample as speech_detect() gives
-// them for the whole audio; without one, the caller commits each utterance, all the audio appended since the last
-// commit. While an utterance goes on, its beginning is read again and again, and the beginning that two readings in a
+// utterances are the regions of transcription by regions: the speech that the detection finds sample for sample as
+// speech_detect() finds it in the whole audio, padded as RegionCut pads it; without one, the caller commits each
+// utterance, all the audio appended since the last commit. While an utterance goes on, its beginning is read again and again, and the beginning that two readings in a
 // row agree on goes out as deltas, which only ever add text; once it is committed, it is recognized whole, and that
 // recognition, which may differ from the deltas, completes it. With a diarization, the completion waits until the
 // diarization has settled the utterance's audio, and carries the speakers within it, while the recognitions after it go
-// on. The events go out in order: an utterance's speech started, its deltas, its speech stopped and its commit, then its
+// on. With an enhancer asked for, each utterance is enhanced whole once it is committed, before its recognition, while
+// the detection and the readings of an utterance under way hear the audio as it arrives. The events go out in order: an utterance's speech started, its deltas, its speech stopped and its commit, then its
 // completion, with the next utterance's events begun meanwhile, and the completions in the order of the utterances.
 
 namespace utterances {
 
-/** What a recognition is asked: the name of the model, or "" for the one the host holds, and the request options. */
+/**
+ * What a recognition is asked: the name of the model, or "" for the one the host holds, the request options, and whether
+ * each utterance is enhanced whole before its recognition.
+ */
 struct Asked {
     std::string model;
     std::vector<RequestOption> options;
+    bool enhance = false;
 };
 
 /** An event of the assembly, about one utterance. */
@@ -88,20 +94,35 @@ public:
                                                  const std::string & draft) = 0;
 };
 
+/** The enhancer of an assembly's utterances, which its host gives where its utterances may be enhanced. */
+class Enhancer {
+public:
+    virtual ~Enhancer() = default;
+    /** Takes the place of an enhancement accepted now among the host's requests; it throws what the host refuses. */
+    virtual std::unique_ptr<Reservation> reserve() = 0;
+    /**
+     * The whole utterance `samples` at `rate` enhanced in the place `reservation` took, with the rate it came at, or
+     * nothing once `cancellation` stops it; it throws what it refuses. The samples are its own.
+     */
+    virtual std::optional<std::pair<std::vector<float>, int>> enhance(Reservation & reservation, std::vector<float> samples, int rate,
+                                                                       Cancellation & cancellation) = 0;
+};
+
 /**
- * A detection of audio given a piece at a time (speech_detection), on a detection model that `keep` keeps until the
- * detection is freed, with the request options it was started with.
+ * A detection of audio given a piece at a time (speech_detection) of the speech alone, on a detection model that `keep`
+ * keeps until the detection is freed, with the cut of transcription by regions that pads its regions.
  */
 class Detection {
 public:
     /**
-     * Starts a detection of audio at `rate` with `options`, which the library checks; its refusal throws a Failure, and so
-     * does a rate below 8000 Hz, whose resampler holds back more audio than the assembly keeps for a region to come.
+     * Starts a detection of audio at `rate` with the cut that `options`, as region_options() completes them, ask for,
+     * which the library checks; its refusal throws a Failure, and so does a rate below 8000 Hz, whose resampler holds back
+     * more audio than the assembly keeps for a region to come.
      */
-    Detection(speech_model * model, std::shared_ptr<const void> keep, std::vector<RequestOption> options, int rate);
+    Detection(speech_model * model, std::shared_ptr<const void> keep, const std::vector<RequestOption> & options, int rate);
 
     int rate() const { return rate_; }
-    const std::vector<RequestOption> & options() const { return options_; }
+    const RegionCut & cut() const { return cut_; }
     /** What keeps the model, which tells the model a host holds now from the one the detection runs on. */
     const void * model() const { return keep_.get(); }
     /**
@@ -113,13 +134,15 @@ public:
     void push(const float * samples, size_t n);
     void end();
     size_t region_count() const;
-    /** The region at `index`, in seconds from the start of the detection's audio. */
-    std::pair<double, double> region(size_t index) const;
+    /** The speech of the region at `index`, in seconds from the start of the detection's audio. */
+    Region region(size_t index) const;
     /**
-     * The start of the region begun and not given yet, and whether it is certain to be given, as
+     * The start of the speech of the region begun and not given yet, and whether it is certain to be given, as
      * speech_detection_speaking() gives them, or nothing.
      */
     std::optional<std::pair<double, bool>> speaking() const;
+    /** Where the speech of the region begun has stopped, unless speech starts again, as speech_detection_ending() gives it. */
+    std::optional<double> ending() const;
     /** Starts again, on the audio that follows, with the same model and options. */
     void restart();
 
@@ -128,7 +151,7 @@ private:
 
     speech_model * model_;
     std::shared_ptr<const void> keep_;
-    std::vector<RequestOption> options_;
+    RegionCut cut_;
     int rate_;
     double reach_back_ = 0;
     std::unique_ptr<speech_detection, decltype(&speech_detection_free)> detection_{nullptr, speech_detection_free};
@@ -139,9 +162,10 @@ class Assembly {
 public:
     /**
      * An assembly of audio at `rate`, whose utterances the caller commits until it is given a detection. `emit` takes
-     * each event, one at a time, on the caller's thread or the assembly's, and must not call the assembly.
+     * each event, one at a time, on the caller's thread or the assembly's, and must not call the assembly. `enhancer`
+     * enhances the utterances where the recognition asks for it, and may be null for a host that asks for none.
      */
-    Assembly(Recognizer & recognizer, int rate, std::function<void(const Event &)> emit);
+    Assembly(Recognizer & recognizer, int rate, std::function<void(const Event &)> emit, Enhancer * enhancer = nullptr);
     /** Stops the recognition under way and drops those that wait; no event follows. */
     ~Assembly();
     Assembly(const Assembly &) = delete;
@@ -208,9 +232,25 @@ private:
         std::string last_reading;
         std::string agreed;
         std::string sent;
+        /**
+         * The sample after its last where the detection says its speech has stopped and the silence under way would end
+         * it, or 0 while someone speaks.
+         */
+        uint64_t ends_at = 0;
     };
 
-    /** A committed utterance that waits for its recognition, with its place or what refused it one. */
+    /**
+     * A reading of the utterance under way to where the silence under way would end it, which runs while that silence
+     * goes on: the commit of a region of the same samples takes its text as its recognition, since a recognition of those
+     * samples, with the reading before as its draft, is what the commit would run. Its utterance, its first sample and
+     * the sample after its last, and once it has ended, its text, or nothing where it failed or stopped.
+     */
+    struct Ending {
+        uint64_t number = 0, first = 0, last = 0;
+        bool done = false;
+        std::optional<Transcript> transcript;
+    };
+
     /** A diarization as the utterances committed while it goes on read it. */
     struct Diarized {
         std::shared_ptr<Diarization> diarization;
@@ -219,6 +259,7 @@ private:
         int first_speaker = 0;
     };
 
+    /** A committed utterance that waits for its recognition, with its place or what refused it one. */
     struct Final {
         uint64_t number = 0;
         /** Its first sample and the sample after its last, counted from the start of the audio. */
@@ -233,8 +274,12 @@ private:
         /** The samples' count, which counts toward held() until the recognition has ended. */
         size_t length = 0;
         Asked asked;
+        /** The place of its enhancement where the recognition asks for one, taken before the recognition's. */
+        std::unique_ptr<Reservation> enhancement;
         std::unique_ptr<Reservation> reservation;
         std::exception_ptr refused;
+        /** The reading of its samples that completes it where it gives a text, its place then passing unused. */
+        std::shared_ptr<Ending> ending;
     };
 
     void work();
@@ -250,7 +295,8 @@ private:
     /** Sends the completions that wait, from the first, while each one's speakers are settled. */
     void release();
     // These run with the mutex held.
-    void take_regions();
+    /** Commits the regions the detection has given, and follows the one begun; `ended` once the detection's audio has. */
+    void take_regions(bool ended = false);
     void announce(Utterance & u);
     void send_agreed(Utterance & u);
     void commit_samples(uint64_t number, uint64_t first, uint64_t last);
@@ -264,6 +310,7 @@ private:
     void send(const Event & e);
 
     Recognizer & recognizer_;
+    Enhancer * enhancer_;
     const int rate_;
     std::function<void(const Event &)> emit_;
     /** The detection, used by the caller alone, and whether the caller commits while there is none. */
@@ -285,9 +332,15 @@ private:
     uint64_t heard_ = 0, buffer_ = 0;
     /** The samples of the utterances committed and not yet recognized. */
     size_t committed_ = 0;
-    /** Where the detection's audio began, how much of it it took, and how many of its regions are committed. */
+    /** Where the detection's audio began, how much of it it took, and how many of its regions it has given. */
     uint64_t origin_ = 0, pushed_ = 0;
     size_t regions_ = 0;
+    /**
+     * The speech of the regions given and not yet committed, whose padding waits on whether speech starts again within
+     * the silence that ends a region, and the end of the last region committed, in seconds of the detection's audio.
+     */
+    std::deque<Region> held_;
+    double from_ = 0;
     uint64_t next_ = 0;
     std::optional<Utterance> current_;
     std::deque<Final> finals_;
@@ -295,6 +348,8 @@ private:
     /** Whether the worker recognizes, an utterance or the beginning of one. */
     bool busy_ = false;
     std::shared_ptr<Cancellation> reading_, final_;
+    /** The reading of the utterance under way to where the silence under way would end it, begun or ended. */
+    std::shared_ptr<Ending> ending_;
     bool closing_ = false;
     std::thread worker_;
 };

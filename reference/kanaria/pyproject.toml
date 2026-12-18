@@ -1,0 +1,20 @@
+[project]
+name = "speech-cpp-kanaria-reference"
+version = "0"
+description = "Runs Kanaria v1.0's ONNX models through ONNX Runtime as the model card's example does, to dump reference tensors, and converts their weights to GGUF"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  # The versions the model card's examples/v1_0/python/requirements.txt pins.
+  "kaldi-native-fbank==1.23.0",
+  "onnxruntime==1.24.4",
+  "soundfile==0.13.1",
+  "numpy",
+  "scipy",
+  # Reads the graphs whose weights convert.py writes and whose intermediate values dump.py exposes.
+  "onnx",
+  "gguf",
+  "huggingface_hub",
+]
+
+[tool.uv]
+package = false

@@ -14,7 +14,6 @@
 #include "args.h"
 #include "backend.h"
 #include "compare.h"
-#include "ggml-cpu.h"
 #include "npy.h"
 #include "qwen3-asr/encoder.h"
 #include "qwen3-asr/layout.h"
@@ -51,7 +50,7 @@ int main(int argc, char ** argv) {
             // weights on the CPU, a feed-forward with tanh's GELU instead of erf's gives 43.1 dB, and attention over the
             // whole utterance instead of its windows 7 to 11 dB.
             const ggml_type type = model.tensor("enc.blk.0.attn_q.weight")->type;
-            const double threshold_db = type == GGML_TYPE_Q8_0 ? 12 : type == GGML_TYPE_F32 && ggml_backend_is_cpu(backend) ? 80 : 20;
+            const double threshold_db = type == GGML_TYPE_Q8_0 ? 12 : type == GGML_TYPE_F32 && is_cpu_backend(backend) ? 80 : 20;
             std::printf("projector output threshold: %.0f dB\n", threshold_db);
             ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
             for (const auto & d : reference_dumps(args[2], model)) {

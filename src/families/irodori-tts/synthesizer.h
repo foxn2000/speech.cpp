@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -12,8 +13,10 @@
 #include "duration.h"
 #include "reference.h"
 #include "sampler.h"
-#include "speaker-encoder.h"
+#include "text-cuts.h"
+#include "latent-encoder.h"
 #include "text-encoder.h"
+#include "text-normalizer.h"
 #include "tokenizer.h"
 
 namespace irodori {
@@ -54,16 +57,30 @@ struct TailCut {
 
 struct Request {
     std::string text;
-    /** The caption that describes the voice and the way of speaking (VoiceDesign); one that strips to nothing is none. */
+    /**
+     * The caption condition, one that strips to nothing being none: in v4 the caption of the voice and the way of
+     * speaking (VoiceDesign), in v5 the voice caption, which describes the voice of a request without a reference.
+     */
     std::string caption;
+    /** v5's style caption, which describes the way of speaking; one that strips to nothing is none. */
+    std::string style;
+    /**
+     * A continuation: the text of the audio it follows, and the latent of all of that audio, row-major
+     * [frames, latent_dim]. The model is conditioned on the two texts joined and on the most recent audio that fits
+     * the training clip with the new speech, which goes on from it.
+     */
+    std::string original_text;
+    std::vector<float> history;
     uint64_t seed = 0;
-    /** The sampler's steps; 0 takes the model's default (4 for MeanFlow, 40 for RF). */
+    /** The sampler's steps; 0 takes the model's default (4 for MeanFlow, 40 for RF, PDD's own steps, which it alone takes). */
     int steps = 0;
     LengthOptions length;
     /** The RF sampler's guidance and schedule; none takes the model file's. A MeanFlow model takes none. */
     std::optional<Guidance> guidance;
     /** The cut at the tail; none takes the model file's settings. */
     std::optional<TailCut> tail;
+    /** The decoder that turns the latent into audio, by its index in the codec's decoders(); 0 is the codec's own. */
+    int decoder = 0;
     /** The sampler's draw of noise, row-major [frames, latent_dim], instead of one from the seed. */
     std::vector<float> noise;
     /** With `noise`, the draw that the guidance's speaker noise is made of, of the voice's speaker condition's size. */
@@ -73,6 +90,8 @@ struct Request {
      * reaches the sink; once it answers false, synthesize() returns without audio.
      */
     std::function<bool(double done)> progress;
+    /** Asked during a later piece of a chained request, after audio has passed: true once the request is to stop. */
+    std::function<bool()> stopped;
 };
 
 /** Where the time of one synthesis went, in seconds, and how long the speech is. */
@@ -101,7 +120,20 @@ public:
     /** A voice from the latent of its reference, row-major [frames, latent_dim]. */
     Voice voice_from_latent(std::vector<float> latent);
 
-    /** Speaks `r.text` in `voice`, passing the audio to `sink` window by window. Returns the samples. */
+    /**
+     * The latent of the audio a continuation follows, mono samples at `sample_rate`, as the runtime encodes its
+     * continuation_wav: resampled to the codec's rate, brought to the codec's loudness and encoded.
+     */
+    std::vector<float> encode_history(std::vector<float> samples, int sample_rate);
+
+    /**
+     * Speaks `r.text` in `voice`, passing the audio to `sink` window by window. Returns the samples. A v5 request of
+     * several sentences, with a predicted length and no noise given, speaks its first sentence alone and the rest as
+     * continuations of the audio before them: all of it at once where it fits the training clip with the first
+     * sentence's audio, and otherwise in pieces of at most half the clip. A piece continues the most recent pieces whose
+     * audio fits the clip whole with its own, at least the piece before it, and reads their text alone. A piece never
+     * ends inside an annotation.
+     */
     size_t synthesize(const Request & r, const Voice & voice, const AudioSink & sink, Stats * stats = nullptr);
 
     int sample_rate() const { return codec_.sample_rate(); }
@@ -112,10 +144,18 @@ public:
     /** The guidance and the cut at the tail of a request that asks for none of its own. */
     const Guidance & default_guidance() const { return sampler_.guidance(); }
     const TailCut & default_tail() const { return tail_; }
+    /** Whether a request takes the model's default steps alone, as a PDD model's does. */
+    bool fixed_steps() const { return sampler_.fixed_steps(); }
     /** Whether the file holds the null speaker, which a voice without a reference speaks with. */
     bool has_null_speaker() const { return model_->boolean("irodori-tts.duration.null_speaker"); }
     /** Whether the file holds the caption's encoder, which a request with a caption needs. */
     bool has_caption() const { return model_->boolean("irodori-tts.caption_condition"); }
+    /** Whether the file holds v5's style caption, which v5-Small holds beside a voice caption and v5-Small-MF alone. */
+    bool has_style() const { return model_->boolean("irodori-tts.style_condition"); }
+    /** Whether the file holds the prefix encoder, which a continuation needs. */
+    bool has_prefix() const { return model_->boolean("irodori-tts.prefix_condition"); }
+    /** How the text is normalized. */
+    Normalizer normalizer() const { return normalizer_; }
 
     /**
      * How the decoder sizes its windows, a short first one of 12 frames, which brings the first audio early, and the
@@ -124,12 +164,55 @@ public:
     static WindowRule window_rule(int hop, int sample_rate, int margin);
 
 private:
+    /** A request's settings, checked: its guidance, steps and cut at the tail, and its captions as the model encodes them. */
+    struct Checked {
+        Guidance guidance;
+        TailCut tail;
+        int steps = 0;
+        bool reference = false;
+        std::string caption, style;
+        const char * caption_option = nullptr;
+    };
+    /** The conditions of one pass but its history, and the frames predicted for it where asked. */
+    struct Prepared {
+        Conditions c;
+        float predicted = 0;
+    };
+    /**
+     * A piece of a request's text, spoken in one pass, with its conditions, encoded once for its length and its
+     * sampling, its predicted frames, its length, and how many parts of the audio before it it continues, the most
+     * recent: the request's own audio and each piece's.
+     */
+    struct Piece {
+        TextSpan span;
+        Conditions c;
+        float predicted = 0;
+        Length length;
+        size_t heard = 0;
+    };
+
+    Checked check(const Request & r, const Voice & voice) const;
+    /** The conditions of `text`, which continues the audio of `original` where that is not empty. */
+    Prepared prepare(const Checked & k, const Voice & voice, const std::string & original, const std::string & text, bool predict);
+    /** The pieces a request speaks, each with its length, before any audio, so that a length refused stops it at once. */
+    std::vector<Piece> plan(const Request & r, const Checked & k, const Voice & voice, Stats & st);
+    /**
+     * Speaks `piece` after the latent `preceding` of the audio it continues, empty for a first pass, passing its audio
+     * to `sink`. Returns the latent of the audio kept, or nothing once the request stops.
+     */
+    std::vector<float> pass(const Request & r, const Checked & k, const Voice & voice, const Piece & piece, const std::vector<float> & preceding,
+                            bool first, const AudioSink & sink, Stats & st, std::chrono::steady_clock::time_point start);
+    /** The tokens of `text`, which throws, naming `option`, past `most` of them, the longest of `what`. */
+    std::vector<int32_t> tokens(const std::string & text, int most, const std::string & what, const char * option) const;
+
     ggml_backend_t backend_;
     std::unique_ptr<ModelFile> model_;
     Codec codec_;
     Tokenizer tokenizer_;
     TextEncoder text_;
-    SpeakerEncoder speaker_;
+    Normalizer normalizer_;
+    LatentEncoder speaker_;
+    std::optional<LatentEncoder> prefix_;
     DurationPredictor duration_;
     Dit dit_;
     Sampler sampler_;

@@ -73,7 +73,12 @@ int check_library(void) {
                                      "min_speech_duration_ms", "min_silence_duration_ms", "speech_pad_ms", "max_speech_duration_s",
                                      "decode_on_cpu", "draft", "experts_on_cpu", "streaming_mode", "spkcache_len", "fifo_len",
                                      "chunk_len", "chunk_right_context", "spkcache_update_period", "onset", "offset", "pad_onset",
-                                     "pad_offset", "min_duration_on", "min_duration_off", "speakers"};
+                                     "pad_offset", "min_duration_on", "min_duration_off", "speakers", "keywords", "keywords_alpha",
+                                     "keywords_guard", "chunk_size_in_seconds", "hop_length_portion", "bwe", "persona", "name", "gender",
+                                     "backchannel", "other_name", "relationship", "situation", "guidance_scale", "eop_bias",
+                                     "speak_first", "chunk_size_ms", "transcript_mode", "voice_caption",
+                                     "cfg_scale_voice_caption", "cfg_min_t_voice_caption", "cfg_min_t_instructions", "cfg_scale_tag",
+                                     "cfg_min_t_tag", "original_text", "codec_decoder"};
     if (speech_option_count() != sizeof options / sizeof options[0]) {
         fprintf(stderr, "FAIL: the library knows %zu options\n", speech_option_count());
         return 1;
@@ -135,8 +140,8 @@ int check_quantize_refusals(const char * model_path) {
     speech_model_info * info = NULL;
     if (speech_model_info_open(model_path, &info) != SPEECH_OK) return fail("speech_model_info_open");
     const int f32 = !strcmp(speech_model_info_weight_type(info), "F32");
-    // Silero VAD's layout keeps every tensor in F32, of which no file of another type is made.
-    const int detection = speech_model_info_task(info) == SPEECH_TASK_DETECTION;
+    // The layouts of Silero VAD and of SEMamba keep every tensor in F32, of which no file of another type is made.
+    const int detection = speech_model_info_task(info) == SPEECH_TASK_DETECTION || speech_model_info_task(info) == SPEECH_TASK_ENHANCEMENT;
     // Nemotron 3.5 Transcribe alone takes IQ4_NL, and no K-quant.
     const char * untaken = !strcmp(speech_model_info_architecture(info), "nemotron-transcribe") ? "q4_k" : "iq4_nl";
     speech_model_info_free(info);
@@ -191,7 +196,8 @@ static int check_identity(const speech_model_info * info) {
     if (!ok) return 0;
     char url[1024];
     snprintf(url, sizeof url, "%s/tree/%s", repository, revision);
-    static const char * const file_types[][2] = {{"0", "F32"}, {"1", "F16"}, {"7", "Q8_0"}, {"18", "Q6_K"}, {"16", "Q5_K"}, {"14", "Q4_K"}};
+    static const char * const file_types[][2] = {{"0", "F32"},  {"1", "F16"},    {"7", "Q8_0"},  {"18", "Q6_K"}, {"16", "Q5_K"},
+                                                 {"14", "Q4_K"}, {"25", "IQ4_NL"}, {"28", "IQ2_S"}, {"39", "NVFP4"}};
     const char * file_type = meta_value_of(info, "general.file_type"), * weight_type = speech_model_info_weight_type(info);
     int typed = 0;
     for (size_t i = 0; i < sizeof file_types / sizeof file_types[0]; i++) {
@@ -258,7 +264,8 @@ static speech_status set_neutral(speech_request * r, speech_option option, int *
         case SPEECH_OPT_TIMESTAMPS:
         case SPEECH_OPT_SPEAKERS: return speech_request_set_bool(r, option, 0);
         case SPEECH_OPT_PROMPT:
-        case SPEECH_OPT_INSTRUCTIONS: return speech_request_set_string(r, option, "");
+        case SPEECH_OPT_INSTRUCTIONS:
+        case SPEECH_OPT_KEYWORDS: return speech_request_set_string(r, option, "");
         default: *has = 0; return SPEECH_OK;
     }
 }
@@ -332,6 +339,12 @@ int check_option_refusals(speech_model * model) {
         if (type == SPEECH_TYPE_FLOAT) {
             snprintf(what, sizeof what, "%s at NaN", name);
             ok &= expect(speech_request_set_float(r, o, NAN), SPEECH_ERROR_INVALID_ARGUMENT, name, what);
+        }
+        if (type == SPEECH_TYPE_STRING) {
+            // A lone continuation byte, and a lead byte the text ends before its continuation.
+            snprintf(what, sizeof what, "%s that is not UTF-8", name);
+            ok &= expect(speech_request_set_string(r, o, "x\xff"), SPEECH_ERROR_INVALID_ARGUMENT, name, what) &
+                  expect(speech_request_set_string(r, o, "x\xe3\x83"), SPEECH_ERROR_INVALID_ARGUMENT, name, what);
         }
         int has_neutral = 0;
         const speech_status neutral = set_neutral(r, o, &has_neutral);
@@ -448,6 +461,10 @@ char * read_whole(const char * path, size_t * size) {
 float * read_audio(const char * dump, size_t * n) {
     char path[4096];
     snprintf(path, sizeof path, "%s/audio.npy", dump);
+    return read_samples(path, n);
+}
+
+float * read_samples(const char * path, size_t * n) {
     size_t size = 0;
     char * data = read_whole(path, &size);
     if (!data) return NULL;

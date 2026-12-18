@@ -1,12 +1,11 @@
 # Qwen3-TTS
 
-This page describes speech.cpp's port of Qwen's [Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice)
-CustomVoice models, which speak ten languages with nine named speakers and pass their audio as they make it.
+Qwen's Qwen3-TTS CustomVoice models speak ten languages with nine named speakers and pass their audio as they make it.
 
-| Name | Upstream | File |
-|---|---|---|
-| `qwen3-tts-0.6b` | [Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) | `Qwen3-TTS-12Hz-0.6B-CustomVoice-Q8_0.gguf`, 1.21 GB |
-| `qwen3-tts-1.7b` | [Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) | `Qwen3-TTS-12Hz-1.7B-CustomVoice-Q8_0.gguf`, 2.29 GB |
+| Name | Upstream | Languages | File |
+|---|---|---|---|
+| `qwen3-tts-0.6b` | [Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) | 10 languages | `Qwen3-TTS-12Hz-0.6B-CustomVoice-Q8_0.gguf`, 1.21 GB |
+| `qwen3-tts-1.7b` | [Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) | 10 languages | `Qwen3-TTS-12Hz-1.7B-CustomVoice-Q8_0.gguf`, 2.29 GB |
 
 ```sh
 speech tts qwen3-tts-0.6b --voice ono_anna --language ja -o out.wav "明日の東京は晴れです。"
@@ -19,9 +18,11 @@ speech serve qwen3-tts-0.6b          # behind OpenAI's speech API
 
 - It speaks with the model's nine speakers ([models.md](../models.md#voices)). The 1.7B model also follows an
   instruction of how to speak.
-- Audio starts as soon as the first 0.08 s frame is made and keeps coming in small chunks, so a player can start on the
-  first chunk. The chunks join without artifacts, and the same request with the same seed gives the same samples.
+- Audio starts as soon as the first frame of 0.08 s is made and keeps coming in small chunks, so a player can start on
+  the first chunk. The chunks join without artifacts.
+- The same request with the same seed gives the same samples.
 - A long text costs memory in proportion to its length.
+- The model has no control of its rate or length, so `speed`, `duration_scale` and `seconds` are refused.
 
 Not supported: voice cloning and VoiceDesign, which are other Qwen3-TTS models.
 
@@ -32,18 +33,16 @@ Not supported: voice cloning and VoiceDesign, which are other Qwen3-TTS models.
 | `voice` | required | one of the nine speakers |
 | `language` | `auto` | `de` `en` `es` `fr` `it` `ja` `ko` `pt` `ru` `zh`; it steers the model |
 | `seed` | drawn | 0 to 2^53 - 1 |
-| `max_seconds` | none | stop the speech at this length |
+| `max_seconds` | none | stops the speech at this length; the model stops by itself at 655 s, and the result says which limit stopped it |
 | `instructions` | `""` | 1.7B only: how to speak, in words (`怒った口調で`, "Speak slowly and softly.") |
-| `do_sample` | true | draw each token, or take the most likely one |
+| `do_sample` | true | draw each token, or take the most likely one; when false, `top_k`, `top_p` and `temperature` are refused |
 | `top_k` | 50 | the most likely tokens a draw keeps; 0 keeps all |
 | `top_p` | 1 | the smallest set of tokens whose probability reaches it |
 | `temperature` | 0.9 | what the logits are divided by |
 | `repetition_penalty` | 1.05 | how much a token already taken is held back |
-| `code_predictor_do_sample`, `code_predictor_top_k`, `code_predictor_top_p`, `code_predictor_temperature` | true, 50, 1, 0.9 | the same for the code predictor, which the official package calls `subtalker_dosample` and the rest |
+| `code_predictor_do_sample`, `code_predictor_top_k`, `code_predictor_top_p`, `code_predictor_temperature` | true, 50, 1, 0.9 | the same for the code predictor |
 
-The sampling options take transformers' names, and their defaults are the official ones. The model has no control of its
-rate or length, so `speed`, `duration_scale` and `seconds` are refused, and so are `top_k`, `top_p` and `temperature`
-when `do_sample` is false. A request stops at `max_seconds` or at the model's limit of 655 s, and the result says which.
+The sampling options take transformers' names, and their defaults are the official ones.
 
 ## Accuracy
 
@@ -56,39 +55,51 @@ Every stage is checked against the official implementation's tensors:
 | Talker and code predictor, F32, CPU and Metal | the official choice on every frame; greedy decoding gives the official frames |
 | Tokenizer | the official tokens on 27 texts, and the official text of 1191 sequences of ids |
 
+The CER of speech-bench's 20 Japanese sentences (`prompts/speak-ja-JP.json`), spoken by `ono_anna` with seeds 1 and 2
+in Q8_0, as `qwen3-asr-1.7b` hears them:
+
+| Model | CER, M5 / RTX 2080 |
+|---|---|
+| `qwen3-tts-0.6b` | 8.1% / 8.5% |
+| `qwen3-tts-1.7b` | 4.5% / 4.9% |
+
 ## Weight types
 
-Each model comes in four types; `NAME:TYPE` fetches one (`speech tts qwen3-tts-0.6b:q6_k`). speech-bench, two
-rounds, on an Apple M5 with Metal on 2026-10-16 and an RTX 2080 with Vulkan on 2026-10-14: the 20 sentences of its `prompts/speak-ja-JP.json`
-with `ono_anna` and seed 1, as Qwen3-ASR 1.7B hears them. The peak memory is the process's on the M5, whose GPU shares
-it, and the VRAM the video memory in use on the RTX 2080. The CER of one type moves by a few points from seed to seed and
-from one machine to the other, so only a larger difference, such as the 0.6B model's Q4_K, tells two types apart.
+Each model comes in four types, and `NAME:TYPE` fetches one (`speech tts qwen3-tts-0.6b:q6_k`).
 
-| Model | Type | File | CER, M5 / RTX 2080 | Peak memory, M5 | VRAM, RTX 2080 | RTFx, M5 / RTX 2080 |
+speech-bench's 20 Japanese sentences spoken by `ono_anna` with seed 1, on an Apple M5 with Metal and an RTX 2080 with
+Vulkan: the CER is of the speech as `qwen3-asr-1.7b` hears it, the memory the process's peak on the M5, whose GPU shares
+it, the VRAM the video memory in use on the RTX 2080, and the RTFx the seconds of audio over the seconds they took, so
+larger is faster.
+
+| Model | Type | File | CER, M5 / RTX 2080 | Memory, M5 | VRAM, RTX 2080 | RTFx, M5 / RTX 2080 |
 |---|---|---|---|---|---|---|
-| 0.6B | Q8_0 | 1.21 GB | 7.3% / 6.0% | 1.37 GB | 1.33 GB | 3.9 / 5.2 |
-| 0.6B | Q6_K | 0.99 GB | 7.0% / 10.3% | 1.16 GB | 1.11 GB | 4.4 / 5.5 |
-| 0.6B | Q5_K | 0.87 GB | 8.3% / 7.0% | 1.03 GB | 0.99 GB | 4.8 / 6.2 |
-| 0.6B | Q4_K | 0.76 GB | 11.1% / 11.0% | 0.92 GB | 0.88 GB | 5.4 / 6.4 |
-| 1.7B | Q8_0 | 2.29 GB | 5.5% / 8.8% | 2.46 GB | 2.41 GB | 2.7 / 4.3 |
-| 1.7B | Q6_K | 1.82 GB | 4.3% / 5.3% | 1.99 GB | 1.94 GB | 3.1 / 4.9 |
-| 1.7B | Q5_K | 1.57 GB | 4.5% / 3.7% | 1.74 GB | 1.69 GB | 3.6 / 5.5 |
-| 1.7B | Q4_K | 1.33 GB | 6.5% / 8.0% | 1.49 GB | 1.45 GB | 4.0 / 5.8 |
+| `qwen3-tts-0.6b` | Q8_0 | 1.21 GB | 7.3% / 12.6% | 1.37 GB | 1.33 GB | 3.9 / 5.0 |
+| `qwen3-tts-0.6b` | Q6_K | 0.99 GB | 7.0% / 6.1% | 1.16 GB | 1.11 GB | 4.4 / 5.4 |
+| `qwen3-tts-0.6b` | Q5_K | 0.87 GB | 8.3% / 6.3% | 1.03 GB | 0.99 GB | 4.8 / 5.9 |
+| `qwen3-tts-0.6b` | Q4_K | 0.76 GB | 11.1% / 14.8% | 0.92 GB | 0.88 GB | 5.4 / 6.1 |
+| `qwen3-tts-1.7b` | Q8_0 | 2.29 GB | 5.5% / 6.3% | 2.46 GB | 2.41 GB | 2.7 / 4.1 |
+| `qwen3-tts-1.7b` | Q6_K | 1.82 GB | 4.3% / 4.2% | 1.99 GB | 1.94 GB | 3.1 / 4.6 |
+| `qwen3-tts-1.7b` | Q5_K | 1.57 GB | 4.5% / 9.3% | 1.74 GB | 1.69 GB | 3.6 / 5.2 |
+| `qwen3-tts-1.7b` | Q4_K | 1.33 GB | 6.5% / 6.1% | 1.49 GB | 1.45 GB | 4.0 / 5.6 |
+
+The CER of one type moves by a few points from seed to seed and between the two machines, so only a larger difference,
+such as the 0.6B model's Q4_K, tells two types apart.
 
 ## Speed
 
-speech-bench, on the M5 on 2026-10-16 and the RTX 2080 on 2026-10-14: the 20 sentences of its `prompts/speak-ja-JP.json`
-with the speaker `ono_anna` and seeds 1 and 2, one request at a time through the worker, Q8_0, the medians of three rounds. The RTFx is the seconds of audio
-over the seconds they took, so larger is faster. The CER is of the speech as Qwen3-ASR 1.7B hears it.
+speech-bench's 20 Japanese sentences spoken by `ono_anna` with seeds 1 and 2, one request at a time through the worker,
+in Q8_0. The time to first audio is the time to the first chunk.
 
-| Model | Device | Time to first audio, p50 | Time to first audio, p90 | RTFx | CER |
-|---|---|---|---|---|---|
-| 0.6B | Apple M5, Metal | 0.029 s | 0.036 s | 3.7 | 8.1% |
-| 1.7B | Apple M5, Metal | 0.041 s | 0.059 s | 2.6 | 4.5% |
-| 0.6B | RTX 2080, Vulkan | 0.024 s | 0.034 s | 5.2 | 6.0% |
-| 1.7B | RTX 2080, Vulkan | 0.032 s | 0.046 s | 4.2 | 6.1% |
+| Model | Device | Time to first audio, p50 | Time to first audio, p90 | RTFx |
+|---|---|---|---|---|
+| `qwen3-tts-0.6b` | Apple M5, Metal | 0.029 s | 0.036 s | 3.7 |
+| `qwen3-tts-0.6b` | RTX 2080, Vulkan | 0.029 s | 0.064 s | 5.0 |
+| `qwen3-tts-1.7b` | Apple M5, Metal | 0.041 s | 0.059 s | 2.6 |
+| `qwen3-tts-1.7b` | RTX 2080, Vulkan | 0.041 s | 0.106 s | 4.1 |
 
-The time to first audio is the time to the first chunk. The 0.6B model often begins its speech with silence, so the
-voice is heard later: on the M5 on 2026-10-08, half a second after the request in the median, from 0.24 s to 0.48 s by
-speaker and up to 1.9 s. The official implementation does the same, 0.89 s in the median over 20 takes of `ono_anna`.
-The 1.7B model begins with 0.10 s.
+- On the RTX 2080 the time to first audio grows with the text: the three long sentences give theirs after 0.07 to
+  0.08 s with the 0.6B model and 0.10 to 0.11 s with the 1.7B model, the others after 0.03 s and 0.04 s.
+- The 0.6B model often begins its speech with silence, so the voice is heard later: on the M5, half a second after the
+  request in the median, from 0.24 s to 0.48 s by speaker and up to 1.9 s. The official implementation does the same,
+  0.89 s in the median over 20 takes of `ono_anna`. The 1.7B model begins with 0.10 s.

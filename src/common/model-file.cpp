@@ -13,6 +13,7 @@
 #include "error.h"
 #include "json.h"
 #include "log.h"
+#include "utf8.h"
 
 namespace {
 
@@ -37,7 +38,7 @@ Error file_error(const std::string & message) {
  */
 Gguf open_gguf(const std::string & path, ggml_context ** ctx) {
     route_ggml_log();
-    std::unique_ptr<FILE, decltype(&std::fclose)> f(ggml_fopen(path.c_str(), "rb"), &std::fclose);
+    std::unique_ptr<FILE, decltype(&std::fclose)> f(open_file(path, "rb"), &std::fclose);
     if (!f) throw Error(Fault::Io, "cannot open " + path + "; check the path and that the file can be read");
     f.reset();
     gguf_init_params params = {/*no_alloc =*/true, /*ctx =*/ctx};
@@ -262,7 +263,7 @@ void ModelFile::allocate(const std::function<ggml_backend_t(const std::string & 
 }
 
 void ModelFile::load() {
-    std::unique_ptr<FILE, decltype(&std::fclose)> f(ggml_fopen(path_.c_str(), "rb"), &std::fclose);
+    std::unique_ptr<FILE, decltype(&std::fclose)> f(open_file(path_, "rb"), &std::fclose);
     if (!f) throw Error(Fault::Io, "cannot open " + path_);
     const uint64_t data_offset = gguf_get_data_offset(gguf_.get());
     std::vector<uint8_t> piece;
@@ -325,6 +326,10 @@ uint32_t ModelFile::u32(const std::string & key) const {
     return gguf_get_val_u32(gguf_.get(), key_id(key, GGUF_TYPE_UINT32));
 }
 
+int32_t ModelFile::i32(const std::string & key) const {
+    return gguf_get_val_i32(gguf_.get(), key_id(key, GGUF_TYPE_INT32));
+}
+
 void ModelFile::upgrade_u32(const std::string & key, uint32_t value) {
     gguf_set_val_u32(gguf_.get(), key.c_str(), value);
 }
@@ -333,12 +338,20 @@ void ModelFile::upgrade_f32(const std::string & key, float value) {
     gguf_set_val_f32(gguf_.get(), key.c_str(), value);
 }
 
+void ModelFile::upgrade_f64(const std::string & key, double value) {
+    gguf_set_val_f64(gguf_.get(), key.c_str(), value);
+}
+
 void ModelFile::upgrade_bool(const std::string & key, bool value) {
     gguf_set_val_bool(gguf_.get(), key.c_str(), value);
 }
 
 void ModelFile::upgrade_str(const std::string & key, const std::string & value) {
     gguf_set_val_str(gguf_.get(), key.c_str(), value.c_str());
+}
+
+void ModelFile::upgrade_u8_array(const std::string & key, const std::vector<uint8_t> & values) {
+    gguf_set_arr_data(gguf_.get(), key.c_str(), GGUF_TYPE_UINT8, values.data(), values.size());
 }
 
 void ModelFile::upgrade_i32_array(const std::string & key, const std::vector<int32_t> & values) {
@@ -391,6 +404,10 @@ ggml_type ModelFile::stored_type(const std::string & name) const {
 
 int64_t ModelFile::tensor_count() const {
     return gguf_get_n_tensors(gguf_.get());
+}
+
+std::string ModelFile::tensor_name(int64_t index) const {
+    return gguf_get_tensor_name(gguf_.get(), index);
 }
 
 float ModelFile::f32(const std::string & key) const {
@@ -533,9 +550,11 @@ ModelIdentity read_identity(const ModelFile & file) {
     const uint32_t value = file.u32("general.file_type");
     const WeightType * named = nullptr;
     std::string known;
-    for (const WeightType & t : weight_types()) {
-        if (t.file_type == value) named = &t;
-        known += (known.empty() ? "" : ", ") + std::to_string(t.file_type) + " (" + tensor_type_text(t.type) + ")";
+    for (const auto * list : {&weight_types(), &converted_weight_types()}) {
+        for (const WeightType & t : *list) {
+            if (t.file_type == value) named = &t;
+            known += (known.empty() ? "" : ", ") + std::to_string(t.file_type) + " (" + tensor_type_text(t.type) + ")";
+        }
     }
     if (!named) {
         throw file_error("the key general.file_type of " + file.path() + " is " + std::to_string(value) +
@@ -555,12 +574,12 @@ ModelIdentity read_identity(const ModelFile & file) {
 
 void check_model_keys(const ModelFile & file, const char * task, const char * language_use) {
     read_identity(file);
-    const std::string file_task = file.one_of("speech.task", {"synthesis", "recognition", "detection", "diarization"});
+    const std::string file_task = file.one_of("speech.task", {"synthesis", "recognition", "detection", "diarization", "enhancement", "dialogue"});
     if (file_task != task) {
         throw file_error(file.path() + " says its speech.task is " + file_task + ", where its family does " + task + "; " + file.remedy());
     }
-    file.size("speech.sample_rate");
-    if ((file_task == "detection" || file_task == "diarization") != !language_use) {
+    if (file_task != "enhancement") file.size("speech.sample_rate");
+    if ((file_task == "detection" || file_task == "diarization" || file_task == "enhancement") != !language_use) {
         throw std::logic_error(std::string("a family of ") + task + (language_use ? " gives a use of languages" : " gives no use of languages"));
     }
     if (!language_use) return;

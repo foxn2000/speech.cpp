@@ -407,7 +407,7 @@ ggml_tensor * Qwen3Decoder::layers(Graph & g, ggml_tensor * x, int64_t rows, boo
         ggml_tensor * up = ggml_mul_mat(ctx, m.tensor(b + "ffn_up"), h);
         g.expand(gate);
         g.expand(up);
-        x = ggml_add(ctx, x, ggml_mul_mat(ctx, m.tensor(b + "ffn_down"), ggml_swiglu_split(ctx, gate, up)));
+        x = ggml_add(ctx, x, mul_mat_f32_activations(ctx, m.tensor(b + "ffn_down"), ggml_swiglu_split(ctx, gate, up)));
     }
     return x;
 }

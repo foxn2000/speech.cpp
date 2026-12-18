@@ -2,158 +2,133 @@
 
 ## Context
 
-speech.cpp builds ggml from a git submodule. ggml-org/ggml v0.27.0 (2026-10-15) gives speech.cpp's models wrong
-results on two supported platforms, in five places, each shown by test-backend-ops cases that fail on the tag on an
-Apple M5 or an RTX 2080 (2026-10-17):
+speech.cpp builds ggml from a git submodule. ggml-org/ggml v0.27.0 gives speech.cpp's models wrong results on supported
+platforms, each shown by `test-backend-ops` cases, or a test of its own, that fail on the tag on an Apple M5, an RTX
+2080 or MoltenVK: Metal's tensor-API `kernel_mul_mm` computes under relaxed precision, Vulkan's q8_1 activations carry
+block sums in half precision, Vulkan's ROPE reads positions in a view from the wrong offset, argmax does not take the
+first of equal values, Metal divides 4-bit scales in half precision, the allocator reuses a plan for a graph wired
+otherwise, a depthwise convolution of one position per channel ignores the kernel's layout, products and convolutions
+stage F32 activations in half precision whatever `ggml_prec_set_src()` asks, and Vulkan's row-wise operations write
+past a tensor's last row. Each fix's commit message on the fork says what fails, where and by how much. On an RTX 5090
+with NVIDIA's Windows drivers 616.92 and 617.42, Irodori-TTS also faults the GPU in Vulkan's coopmat2 products, which
+ggml creates without robust buffer access; only a synthesis in a loop shows it, no case (2026-10-19).
 
-- **Metal's tensor API.** On the M5, M6, A19 and A20, Metal runs matrix products through Metal 4's tensor API by
-  default, on the matrix units those chips have. ggml's `kernel_mul_mm` for it reads the activations in float and asks
-  for relaxed precision, under which it computes less precisely than
-  the simdgroup kernel that the earlier chips run: Irodori-TTS v4.1-Small's synthesis lay 2.3 to 48.3 dB from the
-  official implementation's against 8.7 to 62.5 dB, reazonspeech-nemo-v2's beam search of a 311 s input changed its
-  text, and on speech.cpp's products its result lies 2e-7 to 3e-7 in NMSE from the exact product of the operands
-  rounded to half, where the simdgroup kernel's lies 1e-14 to 2e-12 (2026-10-15). Without relaxed precision the units
-  multiply its float activations in float, and it is slower than the simdgroup kernel, by speech-bench on the M5
-  (2026-10-12): median first audio 0.351 s against 0.251 s for Irodori-TTS v4.1-Small-MF, 1.762 s against 1.239 s for
-  v4.1-Small at 16 steps and 0.072 s against 0.039 s for Qwen3-TTS 0.6B, and median recognition 0.150 s against
-  0.123 s for Qwen3-ASR 0.6B. Given both operands in half precision, as the simdgroup kernel stages them, the units
-  multiply them without relaxed precision as that kernel does, half by half summed in float, faster than it and at
-  least as fast as ggml's relaxed kernel. On an Apple M5 with Q8_0 files (2026-10-15), against the simdgroup kernel:
-  Irodori-TTS v4.1-Small speaks 11.2 s at RTFx 3.67 against 2.37 (ggml's relaxed kernel 3.61) and v4.1-Small-MF at
-  9.76 against 7.72; Qwen3-ASR 0.6B prefills in 18 ms against 41 and encodes in 20 ms against 32;
-  parakeet-tdt_ctc-0.6b-ja encodes 25.5 s in 95 ms against 174; Qwen3-TTS 1.7B gives its first audio in 39 ms
-  against 56. ggml stores each tile of the kernel clipped by the tile's own extents at a 64-bit offset (llama/28748),
-  and the products of 64 and 192 columns, which a store through a slice of the whole output corrupted, pass on v0.27.0.
-- **Vulkan's q8_1 activations.** Vulkan quantizes a matrix product's activations to q8_1 for its integer dot products,
-  and q8_1 carries the sum of each block of 32 activations in half precision. The products of Q4_0, Q4_1, Q5_0, Q5_1,
-  Q4_K, Q5_K, Q2_0 and IQ1_S read that sum, and Qwen3-TTS's activations sum past 65504 in a block, so its Q4_K and Q5_K
-  files gave no finite logit on an RTX 2080, where the CPU and Metal spoke. On v0.27.0 on that RTX 2080, products of
-  such activations give NaN, inf or a relative error of 0.17 to 64. Where no q8_1 kernel takes a product, v0.27.0
-  converts the activations of a quantized weight to half precision on a device with cooperative matrices, the RTX 2080
-  (NV_coopmat2) among them, whose range activations whose block sums pass 65504 approach.
-- **Vulkan's ROPE reading its positions in a view.** Vulkan binds a buffer at its offset rounded down to the device's
-  `minStorageBufferOffsetAlignment`, and a shader adds the rest back. ROPE's shaders do so for their input and output
-  but not for the positions or the frequency factors, so a ROPE whose positions are a view that does not start on that
-  alignment rotates by another row's positions. Qwen3-TTS's code predictor, which reads each step's positions as a view
-  of one input when it runs a frame in one graph, gave logits 1.37 in relative error from the reference on an RTX 2080
-  (16 bytes of alignment), against 0.034 a step at a time, and its CER rose from 15.9% to 20.0% (2026-10-13).
-- **argmax's equal values.** torch.argmax takes the first of equal values, and so do the greedy decoders that
-  speech.cpp checks against it. ggml's argmax takes the last on the CPU and on Metal, and on Vulkan whichever its
-  threads' layout gives, so that a decoder that picks its tokens on the device and one that picks them from the logits
-  on the host could write different tokens at a tie.
-- **Metal's 4-bit scales.** Metal dequantizes Q4_0, Q4_1 and Q4_K dividing the half-precision scale by 16 in half
-  precision. For a model's weights, a few hundredths at most, a Q4_K scale is about 1e-4 and its sixteenth falls among
-  half precision's subnormal numbers, so every Metal kernel reads the weights of the upper nibbles about 1% off: rows of
-  Q4_K weights drawn from [-0.04, 0.04] come back 2.0e-5 in NMSE from the CPU's, and from [-0.004, 0.004] 6.8e-4, on an
-  Apple M5 with v0.27.0 (2026-10-17).
+ggml's kernels also leave some of speech.cpp's graphs slower than they need be: Snake fuses only with the channels along
+`ne[1]`, where the codecs keep them along `ne[0]`; argmax reads a row with one subgroup on Vulkan; Metal takes a product
+to `kernel_mul_mm` only from K of 64; Mamba-1 is five operations that pass every step's activations through memory, and
+Vulkan cannot compute it at all; Metal's CONV_2D loops over the inputs in one thread per output.
 
-ggml reads no setting that avoids the first two through its API, only environment variables: `GGML_METAL_TENSOR_DISABLE`,
-which it reads only while it lists its devices, so that a library sets it in its host's process, unsafely while another
-thread reads the environment; and `GGML_VK_DISABLE_MMVQ`, which it reads when it first creates each Vulkan device, and
-which also moves Q8_0's batched products off their kernels. v0.27.0 reads them as before.
-
-ggml's Vulkan backend also creates its coopmat2 matrix product pipelines with robust buffer access disabled, through
-`VkPipelineRobustnessCreateInfoEXT`, for their speed. On an RTX 5090 with NVIDIA's Windows drivers 616.92 and 617.42,
-Irodori-TTS stopped the GPU in a dispatch of `matmul_f16` multiplying its codec: the driver reported a fault at an
-instruction pointer outside every buffer, Windows reset the GPU, and the driver ended the process with an access
-violation, within one to thirty runs of twenty sentences, and within the first run with submissions serialized
-(2026-10-19). Created keeping the robustness of both storage and uniform buffers, the pipelines gave thirty runs
-without a fault where the same build without it failed in its first, with the same samples; keeping one of the two
-alone still failed. The same products alone in test-backend-ops, 8,450,136 times, an RTX PRO 6000 Blackwell, the same
-GB202 chip, with the Linux driver 595.91.07 for 1,100 sentences, and the RTX 2080 never failed, so no case shows it.
-
-ggml's kernels also leave some of speech.cpp's graphs slower than they need be. On Metal on an Apple M5 (2026-10-13),
-Irodori-TTS v4.1-Small-MF spends 80 to 85% of its synthesis in its codec, and 23 to 26% of the codec's time in Snake,
-which it writes as five operations (a product, a sine, a square, a product and a sum), each a pass over the
-activations. ggml v0.27.0 runs those five as one kernel on Metal and Vulkan only when the channels run along `ne[1]`, while the codecs of Irodori-TTS and Qwen3-TTS keep their activations with the
-channels along `ne[0]`, the layout in which their convolutions run as matrix products and their strided convolutions
-as reshapes. And ggml's argmax reads a row with one threadgroup of at most 256 threads shared among the rows on Metal,
-and with one subgroup, 32 threads on NVIDIA, on Vulkan: an argmax over Qwen3's 151,936 tokens took 59 µs on an Apple M5
-and 190 µs on an RTX 2080 (2026-10-15), longer than the head's product that made the logits on the RTX 2080, so that
-picking Qwen3-ASR's tokens on the device was slower than reading the logits back.
+ggml offers no setting through its API that avoids the first two defects, only environment variables:
+`GGML_METAL_TENSOR_DISABLE`, read while ggml lists its devices, so that a library sets it in its host's process,
+unsafely while another thread reads the environment; and `GGML_VK_DISABLE_MMVQ`, which also moves Q8_0's batched
+products off their kernels.
 
 ## Decision
 
 - **The submodule is the branch `speech.cpp` of github.com/nyosegawa/ggml**, pinned by commit: an upstream release tag,
-  then one commit of `test-backend-ops` cases that show the defects, then one commit for each fix, then one commit for
-  each speed-up, and nothing else.
-- **Metal runs matrix products on the matrix units of the chips that have them**, the M5, M6, A19 and A20, through the
-  tensor API as ggml does, but with a `kernel_mul_mm` of the fork's: it stages both operands in threadgroup memory in
-  half precision, as the simdgroup kernel does, multiplies them without relaxed precision, and stores each tile
-  clipped by its own extents at a 64-bit offset, as ggml's kernel does. Its products are the
-  simdgroup kernel's up to the order of the float sums: on speech.cpp's shapes in F32, F16, Q8_0, Q4_K, Q5_K and Q6_K,
-  the RMS of their difference is at most 1.6e-6 of the output's and its largest value 1.6e-5 of it, and the NMSE from
-  the exact product is the simdgroup kernel's to four digits, or lower (2026-10-15). ggml's own tensor
-  `kernel_mul_mm` is not in the fork. The chips before the M5 keep the simdgroup kernel, as in ggml:
-  `GGML_METAL_TENSOR_ENABLE` turns the tensor API on there and `GGML_METAL_TENSOR_DISABLE` off on any chip.
-- **Vulkan keeps the types whose q8_1 dot products read the block sums off q8_1 activations**, through the
-  dequantizing kernels on activations in F32, never converted to half precision, which then accumulate in F32 as the
-  q8_1 kernels do, whatever precision the product asks for: in half precision, which they take by default, a product
-  past 65504 is clipped. Q8_0, Q6_K and the other types keep the q8_1 path.
-- **Vulkan's ROPE adds the offsets of its positions and frequency factors in a view**, as it adds those of its input
-  and output.
-- **Vulkan keeps robust buffer access on its coopmat2 matrix product pipelines.** On an RTX 2080 with the driver 591.86
-  (2026-10-20), the audio of Irodori-TTS v4.1-Small-MF and Qwen3-TTS 0.6B is the same bit for bit, and the times lie
-  within their rounds' spread, without robustness against with it, the medians of three alternating rounds:
-  v4.1-Small-MF F16 at RTFx 17.40 against 17.53, v4.1-Small F16 at 40 steps 4.04 against 4.12, Qwen3-TTS 0.6B Q8_0
-  4.95 against 5.01, and 69 s recognized by Qwen3-ASR 0.6B Q8_0 in 2.41 against 2.39 s and by
-  parakeet-tdt_ctc-0.6b-ja F16 in 1.44 against 1.45 s. On the RTX 5090, a run of the twenty sentences took about 24 s
-  with robustness kept, as without it.
-- **Metal and Vulkan fuse Snake with the channels along `ne[0]`** as they fuse it with the channels along `ne[1]`.
-- **Metal divides the 4-bit scales by 16 in float**, as it already did for Q5_K.
-- **Every backend's argmax takes the first of equal values**, and **Metal and Vulkan read a row of argmax with as many
-  threads as a threadgroup takes**, up to 512 on Vulkan.
-- **A speed-up is a commit of its own, with `test-backend-ops` cases that show it correct in the same commit, and its
-  effect measured on Metal and on the Windows machine's Vulkan GPU, with the numbers and their conditions (the model,
-  the type, the device and the date) in its commit message.** A speed-up whose effect on one of speech.cpp's models
-  is not measured does not go in.
-- **Each commit comes with what shows it, and goes when its upstream has the same:**
-
-  | Commit | Shown by | Dropped when |
-  |---|---|---|
-  | Vulkan's q8_1 block sums | `test-backend-ops -o MUL_MAT -p large_b`: Q4_0, Q5_0, Q4_K and Q5_K products of activations from 2048 to 4096, and of activations from 512 to 1024 with weights from 0.5 to 1, on Vulkan | the tag passes those cases |
-  | Vulkan's ROPE offsets | `test-backend-ops -o ROPE` and `-o ROPE_BACK`: the cases with `v=4`, whose positions and frequency factors are views one element into a longer tensor, on Vulkan | the tag passes those cases |
-  | Snake fused with the channels along `ne[0]` (speed-up) | `test-backend-ops -o SNAKE_FUSE`: the cases with `channels_first=1`, on Metal and Vulkan | the tag fuses Snake in that layout |
-  | argmax takes the first of equal values | `test-backend-ops -o ARGMAX`: the cases with `ties=1`, whose rows repeat their largest value in every thread, on Metal and Vulkan | the tag's argmax takes the first of equal values on every backend |
-  | argmax reads a row with a threadgroup's threads (speed-up) | `test-backend-ops -o ARGMAX`: rows of 151,936 values, one to eight of them, on Metal and Vulkan | the tag reads a row of argmax with more than one subgroup on Vulkan and more than 256 threads among all rows on Metal |
-  | Metal's matrix units without relaxed precision (fix and speed-up) | `test-backend-ops -o MUL_MAT` on an M5, M6, A19 or A20: the F16 products of 64 and 192 columns, and the products of F32, F16, BF16, Q8_0, Q4_K, Q5_K and Q6_K weights whose outputs end inside a tile, whose K does not fill a step, with broadcast batches, permuted or strided activations and activations in half precision; and the stage checks of speech.cpp on Metal | the tag's tensor-API `kernel_mul_mm` passes those cases, gives the simdgroup kernel's products up to the order of the float sums, and is no slower |
-  | Metal's 4-bit scales in float | `test-backend-ops -o GET_ROWS`: the Q4_0, Q4_1 and Q4_K cases with `range` 0.04 and 0.004, on Metal | the tag passes those cases |
-  | Vulkan's coopmat2 products keep robust buffer access | no `test-backend-ops` case; Irodori-TTS v4 Large Q8_0 speaking the twenty sentences of speech-bench's `prompts/speak-ja-JP.json` in a loop on an RTX 5090 with NVIDIA's Windows driver 616.92 or 617.42 and the pipelines without robustness, which faults within thirty runs | NVIDIA's Windows driver runs that loop thirty times without a fault with the pipelines without robustness, or the tag keeps robustness on them |
-
-  Between tags, a fix found later is a commit of its own on top, with its cases. Moving ggml to a newer tag starts the
-  branch again from that tag: the commit of cases first, on which they run on the
-  devices above, then each fix the table still calls for, then each speed-up the tag still lacks.
+  one commit of `test-backend-ops` cases that show the tag's defects, one commit for each fix, then one for each
+  speed-up, and nothing else. A fix or a speed-up found between tags is one commit on top, with its own cases. A defect
+  of ggml is fixed there rather than avoided in speech.cpp, and a commit goes when the upstream tag does the same (the
+  table below).
+- **A speed-up goes in only with cases that show it correct and its effect measured on one of speech.cpp's models**, on
+  Metal and on the Windows machine's Vulkan GPU, the numbers and their conditions in its commit message.
+- **Metal runs matrix products on the matrix units of the M5, M6, A19 and A20** through the tensor API, with a
+  `kernel_mul_mm` of the fork's that stages both operands in half precision as the simdgroup kernel does (in float for
+  an F32 product that asks for it) and multiplies them without relaxed precision. Its products are the simdgroup
+  kernel's up to the order of the float sums: the RMS of their difference is at most 1.6e-6 of the output's on
+  speech.cpp's shapes (Apple M5, 2026-10-15). The earlier chips keep the simdgroup kernel.
+- **Vulkan keeps robust buffer access, of both storage and uniform buffers, on its coopmat2 matrix product
+  pipelines.** It costs nothing measurable: on an RTX 2080 with the driver 591.86 (2026-10-20) the audio of Irodori-TTS
+  and Qwen3-TTS is the same bit for bit and the times lie within their rounds' spread, and on the RTX 5090 a run of
+  twenty sentences takes about 24 s either way.
+- **A product whose activations ask with `ggml_prec_set_src(t, GGML_PREC_F32, 1)` keeps their range on every
+  backend**; every other product is computed as in ggml. An F32 matrix is multiplied in float. Metal scales the
+  activations of an F16 or quantized matrix by the power of two that brings them within 32768, as ggml's MUL_MAT_ID
+  does, and the products back, which is exact and leaves activations within 32768 as they were. Vulkan keeps them on
+  q8_1 where its kernel does not read the blocks' sums, and otherwise multiplies them in the scalar shaders that stage
+  both operands in float. The CPU multiplies an F16 matrix by them in float. Which products ask is
+  [the-ffn-down-projections-of-language-models-and-audio-token-decoders-keep-their-activations-in-float32s-range-on-every-device.md](the-ffn-down-projections-of-language-models-and-audio-token-decoders-keep-their-activations-in-float32s-range-on-every-device.md).
+- **Vulkan convolves with an F32 kernel in float**, in the scalar shader on every device: a convolution has no way to
+  ask, and speech.cpp's one F32 kernel, SEMamba's, needs float. Its convolutions take 1.6 to 2.7 times as long on an RTX
+  2080 (2026-11-01).
+- **Mamba-1 is one operation of the fork's, `GGML_OP_MAMBA1`**, on the CPU, Metal and Vulkan, from the input
+  projection's output to the gated output, as mamba-ssm computes it. With it and Metal's F32 CONV_2D as an implicit
+  matrix product, RE-USE in F32 enhances 10.44 s of speech in 3.70 s on an Apple M5, against 32.0 s with ggml's
+  operations (2026-11-01).
 
 The alternatives were turned down:
 
-- The environment variables above, set by the library. They change the environment of a host's process, and Vulkan's
-  would also move Q8_0 off its kernels.
-- Keeping the tensor API off on every chip, so that the M5 runs the simdgroup kernel as the earlier chips do. It is as
-  precise, and leaves the matrix units idle, at the speeds above.
-- ggml's tensor `kernel_mul_mm` as ggml runs it, under relaxed precision. It computes less precisely, as above.
-- ggml's tensor `kernel_mul_mm` without relaxed precision. The units multiply its float activations in float, slower
-  than the simdgroup kernel, as above.
-- Converting the activations to half precision once per product, into memory beside the output, for the units to read
-  from device memory. As precise, and up to 1.9 times as fast on products far larger than speech.cpp's, but slower
-  than the simdgroup kernel on the codecs' largest products, with K of 96 (0.6 to 0.8 of its speed, where staging both
-  operands gives 1.1 to 1.4 times it, on an M5 on 2026-10-15), and it takes memory beside every product.
-- Avoiding the shapes and the activations in speech.cpp, such as changing the codec's windows or keeping Qwen3-TTS
-  from K-quants on Vulkan. Every graph can meet the shapes, and every model with large activations the sums.
-- Waiting for ggml-org/ggml to fix them. The models give wrong results on supported platforms until then.
-- Turning coopmat2 off on an affected GPU (`GGML_VK_DISABLE_COOPMAT2`). It avoids the fault, but a run of the twenty
-  sentences took 1.2 to 1.5 times as long on the RTX 5090.
-- Keeping the robustness of the storage buffers or of the uniform buffers alone on those pipelines. Each still failed.
-- Waiting for NVIDIA to fix its driver. Irodori-TTS fails on the drivers users hold until then.
+- The environment variables, set by the library. They change the environment of a host's process, and Vulkan's also
+  moves Q8_0 off its kernels.
+- Waiting for ggml-org/ggml to fix a defect or add a speed-up. The models give wrong results, or run more slowly, on
+  supported platforms until then.
+- Avoiding the shapes and the activations in speech.cpp, such as changing the codecs' windows, keeping Qwen3-TTS from
+  K-quants on Vulkan or scaling RE-USE's activations down. Every graph can meet the shapes and every model with large
+  activations the sums, and the defect stays for every other graph.
 - A fork that carries fixes alone, with speed-ups only in speech.cpp's graphs. ggml's custom operations run on the CPU
-  alone, and laying out the codecs' activations with the channels along `ne[1]` for upstream's Snake kernel would put a
-  transposition of the activations before and after each Snake, or change every convolution of both codecs.
-- Waiting for ggml-org/ggml to add a speed-up. The models run more slowly on supported platforms until then.
+  alone, and laying out the codecs' activations for upstream's Snake kernel would transpose them around each Snake or
+  change every convolution of both codecs.
+- Keeping Metal's tensor API off on every chip. It is as precise, and leaves the matrix units idle: on an Apple M5 with
+  Q8_0 files (2026-10-15) the fork's kernel against the simdgroup kernel gives Irodori-TTS v4.1-Small RTFx 3.67 against
+  2.37, Qwen3-ASR 0.6B's prefill 18 ms against 41 and Qwen3-TTS 1.7B's first audio 39 ms against 56.
+- ggml's tensor `kernel_mul_mm` under relaxed precision. Its products lie 2e-7 to 3e-7 in NMSE from the exact product
+  of the operands rounded to half, against 1e-14 to 2e-12 for the simdgroup kernel; Irodori-TTS v4.1-Small's synthesis
+  lay 2.3 to 48.3 dB from the official's against 8.7 to 62.5 dB, and reazonspeech-nemo-v2's beam search changed the
+  text of a 311 s input (2026-10-15).
+- ggml's tensor `kernel_mul_mm` without relaxed precision. The units multiply its float activations in float, slower
+  than the simdgroup kernel: Qwen3-TTS 0.6B's median first audio came after 0.072 s against 0.039 s (M5, 2026-10-12).
+- Converting the activations to half precision once per product, into memory beside the output. It is slower than the
+  simdgroup kernel on the codecs' largest products, at 0.6 to 0.8 of its speed where staging both operands gives 1.1
+  to 1.4 times it (M5, 2026-10-15), and takes memory beside every product.
+- Turning coopmat2 off on an affected GPU (`GGML_VK_DISABLE_COOPMAT2`). A run of the twenty sentences takes 1.2 to 1.5
+  times as long on the RTX 5090. Keeping the robustness of the storage or of the uniform buffers alone still faults, and
+  waiting for NVIDIA leaves Irodori-TTS failing on the drivers users hold.
+- Every F32 by F32 product in float, whatever it asks for. Irodori-TTS's codec keeps F32 weights whose activations half
+  precision holds, and took 0.481 s against 0.214 s for 4.9 s of speech on an RTX 2080 and 0.571 s against 0.454 s on
+  an M5 (v4.1-Small-MF, 2026-11-01).
+- Float only for products that ask for F32 accumulation (`ggml_prec_set_acc()`). speech.cpp asks it of every product,
+  for Vulkan's accumulation.
+- F32 products staged in half precision everywhere, for the speed of the matrix units. Half precision loses values past
+  65504, which RE-USE's activations reach.
+- Metal staging the operands of an F16 or quantized matrix in float where the activations ask. It took 1.5 to 2 times
+  as long on the tensor API, and the scale loses nothing the CPU keeps, whose quantized products quantize the
+  activations to eight bits.
+- Vulkan scaling the activations as Metal does, which would keep the cooperative matrices. Its matrix shaders read the
+  activations in a dozen variants, against one switch to the scalar shaders that already stage float for an F32 matrix.
+- Mamba-1 written with ggml's operations, with an SSM_SCAN of Mamba-1 added on Vulkan and a faster one on Metal. The
+  operations would still pass every step's activations through memory, and the backward direction would need its
+  sequences flipped before and after.
 
 ## Consequences
 
-Metal computes on the M5 as the simdgroup kernel computes but for the order of the float sums, which moves the stage
-checks' errors as any change of that order does: a build of the simdgroup kernel that only sums the odd steps of K
-apart moves them as far, in both directions. The library does not touch the environment. A ggml update runs the cases
-on the M5 and on the Windows machine's Vulkan GPU, from the Windows build of CI with checks, before the submodule
-moves. A speed-up changes the results of the graphs it covers on Metal
-and Vulkan by rounding alone, and the CPU's not at all.
+The library does not touch the environment. On the M5, Metal computes as the simdgroup kernel computes but for the order
+of the float sums, which moves the stage checks' errors as any change of that order does. A speed-up changes the results
+of the graphs it covers on Metal and Vulkan by rounding alone, and the CPU's not at all, but for an operation of the
+fork's, whose CPU kernel is its reference. A move to a newer tag runs the cases on the M5 and on the Windows machine's
+Vulkan GPU before the submodule moves.
+
+Each commit comes with what shows it, and goes when its upstream has the same:
+
+| Commit | Shown by | Dropped when |
+|---|---|---|
+| Vulkan's q8_1 block sums | `test-backend-ops -o MUL_MAT -p large_b`: Q4_0, Q5_0, Q4_K and Q5_K products of activations from 2048 to 4096, and of activations from 512 to 1024 with weights from 0.5 to 1, on Vulkan | the tag passes those cases |
+| Vulkan's ROPE offsets | `test-backend-ops -o ROPE` and `-o ROPE_BACK`: the cases with `v=4`, whose positions and frequency factors are views one element into a longer tensor, on Vulkan | the tag passes those cases |
+| Snake fused with the channels along `ne[0]` (speed-up) | `test-backend-ops -o SNAKE_FUSE`: the cases with `channels_first=1`, on Metal and Vulkan | the tag fuses Snake in that layout |
+| argmax takes the first of equal values | `test-backend-ops -o ARGMAX`: the cases with `ties=1`, whose rows repeat their largest value in every thread, on Metal and Vulkan | the tag's argmax takes the first of equal values on every backend |
+| argmax reads a row with a threadgroup's threads (speed-up) | `test-backend-ops -o ARGMAX`: rows of 151,936 values, one to eight of them, on Metal and Vulkan | the tag reads a row of argmax with more than one subgroup on Vulkan and more than 256 threads among all rows on Metal |
+| Metal's matrix units without relaxed precision (fix and speed-up) | `test-backend-ops -o MUL_MAT` on an M5, M6, A19 or A20: the F16 products of 64 and 192 columns, and the products of F32, F16, BF16, Q8_0, Q4_K, Q5_K and Q6_K weights whose outputs end inside a tile, whose K does not fill a step, with broadcast batches, permuted or strided activations and activations in half precision; and the stage checks of speech.cpp on Metal | the tag's tensor-API `kernel_mul_mm` passes those cases, gives the simdgroup kernel's products up to the order of the float sums, and is no slower |
+| Metal's 4-bit scales in float | `test-backend-ops -o GET_ROWS`: the Q4_0, Q4_1 and Q4_K cases with `range` 0.04 and 0.004, on Metal | the tag passes those cases |
+| the allocator plans a graph wired otherwise again | `test-gallocr-topology`: two graphs of as many nodes and leafs and the same sizes, wired otherwise, allocated one after the other with one allocator, on the CPU and Metal | the tag's `ggml_gallocr_alloc_graph()` plans such a graph again |
+| a depthwise convolution of one position per channel takes the kernel's layout | `test-backend-ops -o CONV_2D_DW`: inputs [1, 1, 64] by 3x3 and [1, 1, 1024] by 9x9 with a channel-fastest kernel, in F32 and F16, on Metal and Vulkan | the tag passes those cases |
+| F32 products in float where the activations ask for it, on Metal and Vulkan | `test-backend-ops -o MUL_MAT`: F32 by F32 whose src1 asks for `GGML_PREC_F32`, with values of 6.6e4 to 7.2e4 in the activations (128 to 64 at 151*81 and 251*161 positions, 129x77x1000, 1024x192x288) and in the matrix (129x77x1000), on Metal with and without the tensor API and on Vulkan | the tag passes those cases |
+| activations that ask for F32 keep their range in products of F16 and quantized matrices, on Metal, Vulkan and the CPU | `test-backend-ops -o MUL_MAT -p src1_prec=f32` and `-o MUL_MAT_ID -p amax=100000`: F16, Q8_0, Q6_K, Q5_K, Q4_K, IQ4_NL and IQ3_XXS matrices of 2048x512 by activations of 6.6e4 to 1e5 at 1 to 363 rows, and 8 of 32 experts of them over 64 tokens, on Metal with and without the tensor API and on Vulkan | the tag passes those cases on Metal, Vulkan and the CPU |
+| Vulkan's convolutions of an F32 kernel in float | `test-backend-ops -o CONV_2D`: an F32 kernel with values of 6.6e4 to 7.2e4 in the input (64 to 64 channels over 323 by 403, 8 to 17 over 19 by 17) and in the kernel (the latter), on Vulkan on a device with cooperative matrices, such as the RTX 2080 | the tag passes those cases |
+| Vulkan's row-wise operations bounded | `test-backend-ops` NORM, RMS_NORM_BACK, L2_NORM, SUM_ROWS, MEAN and CUMSUM of rows of 64 with 513 rows, 513 over three dimensions and 40411, on Vulkan under a driver that writes outside a descriptor's range, such as MoltenVK | the tag passes those cases |
+| Mamba-1 as one operation (speed-up) | `test-backend-ops -o MAMBA1`: d_inner 256 at 251 tokens of 161 and 481 sequences and 161 and 481 tokens of 251, each way, sequences of 1 and 5 steps, and d_inner 128 and 512 on Metal, on Metal and Vulkan | the tag has an operation of Mamba-1 that SEMamba's graph can take, as fast on Metal and Vulkan |
+| Metal's kernel_mul_mm from K of 32 (speed-up) | `test-backend-ops -o MUL_MAT`: F32, F16, BF16 and Q8_0 weights with K of 32 to 63 over 9 to 3200 columns, broadcast and permuted, and the BF16 by BF16 products of K 32 to 48, on Metal with and without the tensor API | the tag sends products of K from 32 over more than 8 columns to kernel_mul_mm |
+| Metal's F32 CONV_2D as an implicit matrix product (speed-up) | `test-backend-ops -o CONV_2D`: every case of an F32 kernel, among them SEMamba's convolutions on 2 s of 16 kHz audio, on Metal with and without the tensor API | the tag's Metal CONV_2D of an F32 kernel is as fast |
+| Vulkan's coopmat2 products keep robust buffer access | no `test-backend-ops` case; Irodori-TTS v4 Large Q8_0 speaking the twenty sentences of speech-bench's `prompts/speak-ja-JP.json` in a loop on an RTX 5090 with NVIDIA's Windows driver 616.92 or 617.42 and the pipelines without robustness, which faults within thirty runs | NVIDIA's Windows driver runs that loop thirty times without a fault with the pipelines without robustness, or the tag keeps robustness on them |
+
+Between tags, a fix or a speed-up found later is a commit of its own on top, with its cases. Moving ggml to a newer tag
+starts the branch again from that tag: the commit of cases first, on which they run on the devices above, then each fix
+the table still calls for, then each speed-up the tag still lacks.

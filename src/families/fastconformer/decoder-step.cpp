@@ -7,21 +7,20 @@ namespace fastconformer {
 DecoderStep::DecoderStep(const PredictionNetwork & prediction, const Joint & joint, ggml_backend_t backend, int64_t frames)
     : backend_(backend), allocator_(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)), ggml_gallocr_free) {
     if (!allocator_) throw Error(Fault::OutOfMemory, "cannot create a graph allocator");
-    const auto initial = prediction.initial_state();
     label_ = graph_.input(std::vector<int32_t>{0}, 1);
-    for (const auto & buffer : initial) state_.push_back(graph_.input(buffer, (int64_t) buffer.size()));
+    state_ = graph_.input(prediction.initial_state(), prediction.state_size());
     frames_ = graph_.input(std::vector<float>((size_t) (joint.hidden() * frames)), joint.hidden(), frames);
     step_ = prediction.build(graph_, label_, state_);
     predicted_ = joint.project_prediction(graph_.ctx(), step_.output);
     logits_ = joint.build(graph_.ctx(), frames_, predicted_);
     graph_.output(logits_);
     graph_.output(predicted_);
-    for (auto * buffer : step_.state) graph_.output(buffer);
+    graph_.output(step_.state);
 }
 
 void DecoderStep::compute(int32_t label, const PredictionState & state, const std::vector<float> & frames) {
     graph_.set(label_, std::vector<int32_t>{label});
-    for (size_t i = 0; i < state_.size(); i++) graph_.set(state_[i], state[i]);
+    graph_.set(state_, state);
     graph_.set(frames_, frames);
     if (allocated_) graph_.compute_again(backend_);
     else {

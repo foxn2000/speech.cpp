@@ -14,29 +14,27 @@ reproducible, and to write the GGUF file the C++ reads.
 
 `dump.py` runs the official implementation on the CPU in float32 and writes `out/<case>/*.npy` and `meta.json`.
 
-- Run the official entry point once with its stages wrapped, so that what is saved is what it computed; recompute the
+- Run the official entry point once with its stages wrapped, so that what is saved is what it computed. Recompute the
   finer stages from those inputs and assert that the recomputation equals the official result.
 - Fix every random draw (the noise, a sampler's seed) and save it, so that the C++ can start from the same draw.
 - Write a case for each request option and each setting that changes the computation: a voice, a caption, a guidance
   mode, a chunk size, a language given and detected, a long input that the official code splits.
 - Keep `meta.json` complete: the checkpoint's revision, the request as given, the lengths, and anything the C++ needs
   to check the dump against.
-- Use only audio that may be published: FLEURS, Common Voice, or speech synthesized for the purpose. Dumps are large
-  and stay out of Git (`reference/*/out/`).
+- Use only audio that may be published: FLEURS, Common Voice, or speech synthesized for the purpose. Never use a
+  recording of a person who has not agreed to it.
+- Dumps are large and stay out of Git (`reference/*/out/`).
 
 ## Conversion
 
-`convert.py` writes one GGUF file per model, its codec or frontend included.
+`convert.py` writes one GGUF file per model, its codec or frontend included, by AGENTS.md's
+[GGUF layout](../../../AGENTS.md#the-gguf-layout) rules: the specification's `general.*` keys, every constant a key
+whose source the converter names, every key required with one type, and exactly the tensors the keys call for. Beyond
+those rules:
 
-- The model's identity and languages go in the GGUF specification's `general.*` keys, under the names it gives them;
-  no key of speech.cpp's own holds a fact the specification has a key for.
-- Every constant the C++ needs is a key, from the checkpoint's config or, where it has none, from the official code;
-  the converter says where each comes from.
-- Every key is required and has one type; the tensors are exactly the ones the keys call for.
 - The file is named from its keys by the GGUF naming convention (`<Name>-<size label>-<type>.gguf`).
-- `speech.layout` names the layout's version and `speech.requires` the release that first reads it; the converter keeps
+- `speech.layout` names the layout's version and `speech.requires` the release that first reads it. The converter keeps
   a table of both.
 - Write F32 alone. F16, Q8_0 and lower types are made with `speech quantize`, which follows the family's `layout.cpp`
-  table; `checks/compare/quantize_compare.py` shows that a file made again equals the released one byte for byte.
-
-Run the conversion twice and compare the bytes: a converter that is not deterministic cannot be pinned.
+  table. `checks/compare/quantize_compare.py` shows that a file made again equals the released one byte for byte.
+- Run the conversion twice and compare the bytes: a converter that is not deterministic cannot be pinned.

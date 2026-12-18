@@ -201,13 +201,13 @@ ggml_tensor * LanguageModel::experts(Graph & g, int l, ggml_tensor * x, ggml_ten
     weights = ggml_scale(c, weights, routed_scale_);
     const auto relu2 = [&](ggml_tensor * t) { return ggml_sqr(c, ggml_relu(c, t)); };
     ggml_tensor * up = mul_mat_id(c, m_.tensor(p + "ffn_up_exps.weight"), ggml_reshape_3d(c, x, h_, 1, n), chosen);
-    ggml_tensor * down = ggml_mul(c, mul_mat_id(c, m_.tensor(p + "ffn_down_exps.weight"), relu2(up), chosen), weights);
+    ggml_tensor * down = ggml_mul(c, mul_mat_id_f32_activations(c, m_.tensor(p + "ffn_down_exps.weight"), relu2(up), chosen), weights);
     ggml_tensor * sum = nullptr;
     for (int e = 0; e < used_; e++) {
         ggml_tensor * one = ggml_view_2d(c, down, h_, n, down->nb[2], (size_t) e * down->nb[1]);
         sum = sum ? ggml_add(c, sum, one) : one;
     }
-    ggml_tensor * shared = mul_mat(c, m_.tensor(p + "ffn_down_shexp.weight"), relu2(mul_mat(c, m_.tensor(p + "ffn_up_shexp.weight"), x)));
+    ggml_tensor * shared = mul_mat_f32_activations(c, m_.tensor(p + "ffn_down_shexp.weight"), relu2(mul_mat(c, m_.tensor(p + "ffn_up_shexp.weight"), x)));
     return ggml_add(c, sum, shared);
 }
 

@@ -93,6 +93,15 @@ char * read_whole(const char * path, size_t * size);
  */
 float * read_audio(const char * dump, size_t * n);
 
+/** The values of a one-dimensional little-endian float32 array in NumPy's format 1.0 at `path`, or NULL; the caller frees them. */
+float * read_samples(const char * path, size_t * n);
+
+/**
+ * The checks of a dialogue model: `argv` is <model.gguf> <dump folder of reference/haru/dump.py> <scratch folder>
+ * [--device NAME], the scratch folder taking the WAVE and voice files the check writes. Returns the exit status.
+ */
+int check_dialogue(int argc, char ** argv);
+
 /** The checks of a recognition model: `argv` is <model.gguf> <dump folder>... [--device NAME]. Returns the exit status. */
 
 /**
@@ -113,6 +122,12 @@ int check_recognition(int argc, char ** argv);
  * NAME]. Returns the exit status.
  */
 int check_diarization(int argc, char ** argv);
+
+/**
+ * The checks of an enhancement model: `argv` is <model.gguf> <dump folder of reference/semamba/dump.py>... [--device
+ * NAME]. Returns the exit status.
+ */
+int check_enhancement(int argc, char ** argv);
 
 /** The sentence a synthesis model speaks in most checks. */
 #define SENTENCE "明日の東京は晴れで、最高気温は二十四度の予報です。"

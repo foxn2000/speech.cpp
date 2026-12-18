@@ -35,8 +35,9 @@ numbers in the pull request's description instead.
 
 - A request without new options gives the previous release's float samples: `checks/compare/same_audio.py <old lib>
   <model> <new lib> <model> <prompts.json> --voice … --seeds …`, on Metal and on the CPU, and on Vulkan before the
-  release.
-- A decoder that may be cut into windows of any size gives the samples of one whole decode, for several forced
-  patterns, on every backend. A decoder that carries state between chunks (Qwen3-TTS's codec) does not, and keeps a
-  fixed schedule.
+  release. Where it cannot, the difference is measured and written down.
+- A computation may follow the machine's speed (window or chunk sizes) only where every size gives the same samples. A
+  decoder that may be cut into windows of any size gives the samples of one whole decode, for several forced patterns,
+  on every backend. A decoder that carries state between chunks (Qwen3-TTS's codec) does not, and keeps a fixed
+  schedule.
 - The same seed gives the same samples on the same device.

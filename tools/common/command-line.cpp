@@ -40,7 +40,7 @@ std::string meant(const Command & command, const std::string & name) {
     const size_t dot = name.find('.');
     if (command.task_options && dot != std::string::npos) {
         flags.clear();
-        for (speech_task t : {SPEECH_TASK_SYNTHESIS, SPEECH_TASK_RECOGNITION, SPEECH_TASK_DETECTION, SPEECH_TASK_DIARIZATION}) {
+        for (speech_task t : {SPEECH_TASK_SYNTHESIS, SPEECH_TASK_RECOGNITION, SPEECH_TASK_DETECTION, SPEECH_TASK_DIARIZATION, SPEECH_TASK_ENHANCEMENT}) {
             for (speech_option o : vocabulary()) flags.push_back(std::string("--") + task_prefix(t) + "." + option_flag(o).substr(2));
         }
     }
@@ -124,7 +124,7 @@ CommandLine parse_command_line(const Command & command, const std::vector<std::s
         bool request_option = !flag && command.request_options && option_of_flag(name, option);
         if (!flag && !request_option && command.task_options) {
             const size_t dot = name.find('.');
-            for (speech_task t : {SPEECH_TASK_SYNTHESIS, SPEECH_TASK_RECOGNITION, SPEECH_TASK_DETECTION, SPEECH_TASK_DIARIZATION}) {
+            for (speech_task t : {SPEECH_TASK_SYNTHESIS, SPEECH_TASK_RECOGNITION, SPEECH_TASK_DETECTION, SPEECH_TASK_DIARIZATION, SPEECH_TASK_ENHANCEMENT}) {
                 if (dot != std::string::npos && name.compare(0, dot, std::string("--") + task_prefix(t)) == 0 &&
                     option_of_flag("--" + name.substr(dot + 1), option)) {
                     task = t;
@@ -218,6 +218,8 @@ const char * task_prefix(speech_task task) {
         case SPEECH_TASK_RECOGNITION: return "asr";
         case SPEECH_TASK_DETECTION: return "vad";
         case SPEECH_TASK_DIARIZATION: return "diarize";
+        case SPEECH_TASK_ENHANCEMENT: return "enhance";
+        case SPEECH_TASK_DIALOGUE: return "talk";
     }
     return "";
 }

@@ -6,8 +6,8 @@ description: Write, rewrite, consult or clean up speech.cpp's decision records i
 # Decision records
 
 A record keeps what the code cannot show: why speech.cpp does something one way and not another, and which designs
-were turned down. An agent lists `docs/adr/` and reads a record only when its file name covers the behavior it is about
-to change, so a record is short, found by its name, and true today. The file names are the index; there is no other.
+were turned down. An agent reads a record only when its file name covers the behavior it is about to change, so a
+record is short, found by its name, and true today. The file names are the index; there is no other.
 
 ## 1. Whether it is a record
 
@@ -62,9 +62,9 @@ other by file name, and those links must resolve.
 
 ## 5. Reading records
 
-- List `docs/adr/` and read a record only when its name covers the behavior you are about to change.
-- If the change contradicts a record, stop and tell the user which record and why it should change. Rewrite it only
-  after the user agrees, in the same pull request as the code.
+AGENTS.md's [Decisions](../../AGENTS.md#decisions) says when to read records. When a change contradicts one, tell the
+user which record and why it should change, and rewrite it only after the user agrees, in the same pull request as the
+code.
 
 ## 6. Cleaning up the records
 

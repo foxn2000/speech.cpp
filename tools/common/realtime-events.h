@@ -28,6 +28,10 @@ constexpr int kRate = 24000;
 /** The member of the session that sets the transcription's options. */
 constexpr const char * kTranscription = "session.audio.input.transcription";
 
+/** The request options that the members of kTranscription of the same names set. */
+constexpr speech_option kTranscriptionOptions[] = {SPEECH_OPT_LANGUAGE, SPEECH_OPT_PROMPT, SPEECH_OPT_KEYWORDS, SPEECH_OPT_KEYWORDS_ALPHA,
+                                                   SPEECH_OPT_KEYWORDS_GUARD};
+
 /**
  * The error of what a transcription or the check of its options threw: an ApiError as it is, the library's Failure by
  * its category, its param the member of the session that set the option at fault, and anything else as internal.

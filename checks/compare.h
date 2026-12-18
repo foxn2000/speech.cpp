@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -45,4 +46,15 @@ inline bool keep_worst(Diff & worst, const Diff & d) {
 
 inline void print_diff(const std::string & what, const Diff & d) {
     std::printf("%-34s SNR %6.1f dB, max |diff| %.2e\n", what.c_str(), d.snr_db, d.max_abs);
+}
+
+/** Whether `got` is `want` with one element more or one fewer, anywhere. */
+template <typename T>
+bool one_apart(const std::vector<T> & got, const std::vector<T> & want) {
+    const std::vector<T> & longer = got.size() > want.size() ? got : want;
+    const std::vector<T> & shorter = got.size() > want.size() ? want : got;
+    if (longer.size() != shorter.size() + 1) return false;
+    size_t i = 0;
+    while (i < shorter.size() && longer[i] == shorter[i]) i++;
+    return std::equal(shorter.begin() + (std::ptrdiff_t) i, shorter.end(), longer.begin() + (std::ptrdiff_t) i + 1);
 }

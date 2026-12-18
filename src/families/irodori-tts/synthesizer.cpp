@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
 
 #include "error.h"
 #include "layout.h"
+#include "loudness.h"
+#include "resample.h"
+#include "text-cuts.h"
 #include "text-normalizer.h"
 #include "wav.h"
 
@@ -82,12 +86,14 @@ Synthesizer::Synthesizer(const std::string & model_path, ggml_backend_t backend,
       codec_(*model_, backend),
       tokenizer_(*model_),
       text_(*model_),
-      speaker_(*model_),
+      normalizer_(normalizer_named(model_->str("irodori-tts.text.normalizer"))),
+      speaker_(*model_, "speaker"),
       duration_(*model_),
       dit_(*model_, backend, attention),
       sampler_(dit_, *model_, backend),
       reference_(*model_),
       tail_(*model_) {
+    if (has_prefix()) prefix_.emplace(*model_, "prefix");
     allocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
 }
 
@@ -100,7 +106,7 @@ Voice Synthesizer::voice_from_latent(std::vector<float> latent) {
     v.frames = (int) (latent.size() / codec_.latent_dim());
     v.latent = std::move(latent);
     Graph g;
-    ggml_tensor * state = speaker_.build(g, v.latent);
+    ggml_tensor * state = LatentEncoder::with_summary(g, speaker_.build(g, v.latent));
     g.output(state);
     g.compute(backend_, allocr_);
     v.speaker = Graph::read(state);
@@ -125,72 +131,283 @@ Voice Synthesizer::load_voice(const std::string & path) {
     return v;
 }
 
-size_t Synthesizer::synthesize(const Request & r, const Voice & voice, const AudioSink & sink, Stats * stats) {
-    if (r.guidance && dit_.meanflow()) throw std::logic_error("a MeanFlow model takes no guidance, and the options of its file offer none");
-    const bool reference = voice.speaker_tokens > 0;
-    if (!reference && !has_null_speaker()) throw std::logic_error("a voice without a reference reached a file without the null speaker");
-    const std::string caption = strip_caption(r.caption);
-    if (!caption.empty() && !has_caption()) throw std::logic_error("a caption reached a file without the caption's encoder");
-    const TailCut & tail = r.tail ? *r.tail : tail_;
-    const int steps = r.steps > 0 ? r.steps : sampler_.default_steps();
-    duration_.check(r.length);
-    const Guidance guidance = sampler_.check(r.guidance ? *r.guidance : sampler_.guidance(), steps, reference, !caption.empty());
-    tail_.check(tail);
-    Stats local;
-    Stats & st = stats ? *stats : local;
-    const auto start = std::chrono::steady_clock::now();
-    std::vector<float> text_state, caption_state;
-    float predicted = 0;
-    int tokens = 0, caption_tokens = 0;
-    {
-        Timer t{st.text};
-        const std::string text = normalize_text(r.text);
-        if (text.empty()) throw Error(Fault::InvalidArgument, "the text is empty after normalization; give a text to speak", "text");
-        const std::vector<int32_t> ids = tokenizer_.encode(text);
-        tokens = (int) ids.size();
-        if (tokens > text_.max_tokens()) {
-            throw Error(Fault::OutOfRange, "the text is " + std::to_string(tokens) + " tokens long and Irodori-TTS takes at most " +
-                                               std::to_string(text_.max_tokens()) + "; split it into sentences",
-                        "text");
+std::vector<float> Synthesizer::encode_history(std::vector<float> samples, int sample_rate) {
+    if (!has_prefix()) throw std::logic_error("a continuation reached a file without the prefix encoder");
+    const Resampler resample(sample_rate, codec_.sample_rate());
+    const std::vector<float> audio = normalize_loudness(resample(std::move(samples)), codec_.sample_rate(), model_->f32("irodori-tts.prefix.lufs"));
+    return codec_.encode(audio);
+}
+
+std::vector<int32_t> Synthesizer::tokens(const std::string & text, int most, const std::string & what, const char * option) const {
+    std::vector<int32_t> ids = tokenizer_.encode(text);
+    if ((int) ids.size() > most) {
+        throw Error(Fault::OutOfRange, what + " is " + std::to_string(ids.size()) + " tokens long and Irodori-TTS takes at most " +
+                                           std::to_string(most) + "; shorten it",
+                    option);
+    }
+    return ids;
+}
+
+namespace {
+
+/** Whether an annotation of `text` between `begin` and `end` is left open: a [...] or <...>, or a scope's tag. */
+bool unclosed(const std::string & text, size_t begin, size_t end) {
+    int depth = 0;
+    for (size_t at = begin; at < end; at++) {
+        const char c = text[at];
+        if (c != '[' && c != '<') continue;
+        const size_t close = text.find(c == '[' ? ']' : '>', at + 1);
+        if (close == std::string::npos || close >= end) return true;
+        if (c == '<') depth += text[at + 1] == '/' ? -1 : 1;
+        at = close;
+    }
+    return depth > 0;
+}
+
+/**
+ * The sentences of `text` (cut_spans()), joined where a cut would fall inside an annotation, such as a scope
+ * <whisper>...</whisper>, which a piece of a chained request holds whole.
+ */
+std::vector<TextSpan> sentences(const std::string & text) {
+    std::vector<TextSpan> out;
+    for (const TextSpan & s : cut_spans(text, Cut::Sentences)) {
+        if (!out.empty() && unclosed(text, out.back().begin, out.back().end)) out.back().end = s.end;
+        else out.push_back(s);
+    }
+    return out;
+}
+
+}  // namespace
+
+Synthesizer::Checked Synthesizer::check(const Request & r, const Voice & voice) const {
+    if (r.guidance && !dit_.guided()) throw std::logic_error("a MeanFlow or PDD model takes no guidance, and the options of its file offer none");
+    if (r.decoder < 0 || r.decoder >= (int) codec_.decoders().size()) throw std::logic_error("a decoder the file does not hold");
+    Checked k;
+    k.reference = voice.speaker_tokens > 0;
+    if (!k.reference && !has_null_speaker()) throw std::logic_error("a voice without a reference reached a file without the null speaker");
+    // v4's caption is the request's instructions; v5's is its voice caption, and its style the instructions.
+    const bool v5 = has_style();
+    k.caption_option = v5 ? "voice_caption" : "instructions";
+    k.caption = caption_text(r.caption, normalizer_, v5 && has_caption() ? model_->str("irodori-tts.caption.prefix") : "", k.caption_option);
+    if (!k.caption.empty() && !has_caption()) throw std::logic_error("a caption reached a file without the caption's encoder");
+    if (!k.caption.empty() && v5 && k.reference) {
+        throw Error(Fault::InvalidArgument, "a voice caption describes the voice of a request without a reference; give voice none or leave out voice_caption",
+                    "voice_caption");
+    }
+    if (!r.style.empty() && !v5) throw std::logic_error("a style caption reached a file without the style's encoder");
+    k.style = v5 ? caption_text(r.style, normalizer_, model_->str("irodori-tts.style.prefix"), "instructions") : "";
+    const bool continuation = !r.history.empty();
+    if (continuation && !has_prefix()) throw std::logic_error("a continuation reached a file without the prefix encoder");
+    if (continuation != !normalize_text(r.original_text, normalizer_).empty()) {
+        throw Error(Fault::InvalidArgument,
+                    continuation ? "a continuation takes the text of the audio it follows; give original_text"
+                                 : "original_text is the text of the audio a continuation follows; give that audio as well, or leave it out",
+                    "original_text");
+    }
+    k.tail = r.tail ? *r.tail : tail_;
+    k.steps = r.steps > 0 ? r.steps : sampler_.default_steps();
+    duration_.check(r.length, continuation);
+    // The tags' branch reads the text the model is conditioned on, a continuation's original text included.
+    const bool tags = dit_.guided() && model_->boolean("irodori-tts.text.tags") &&
+                      strip_tags(continuation ? join_texts(r.original_text, r.text, normalizer_) : normalize_text(r.text, normalizer_)).has_value();
+    k.guidance = sampler_.check(r.guidance ? *r.guidance : sampler_.guidance(), k.steps, {k.reference, !k.caption.empty(), !k.style.empty(), tags});
+    tail_.check(k.tail);
+    return k;
+}
+
+Synthesizer::Prepared Synthesizer::prepare(const Checked & k, const Voice & voice, const std::string & original, const std::string & text,
+                                           bool predict) {
+    const bool continuation = !original.empty();
+    Prepared p;
+    Conditions & c = p.c;
+    c.speaker = voice.speaker;
+    c.speaker_tokens = voice.speaker_tokens;
+    const std::string normalized = normalize_text(text, normalizer_);
+    if (normalized.empty()) throw Error(Fault::InvalidArgument, "the text is empty after normalization; give a text to speak", "text");
+    const int most = text_.max_tokens();
+    // A continuation's model reads the original text and the text joined.
+    const std::vector<int32_t> own = tokens(normalized, most, "the text", "text");
+    const std::vector<int32_t> ids =
+        continuation ? tokens(join_texts(original, text, normalizer_), most, "the original text and the text together", "original_text") : own;
+    c.text_tokens = (int) ids.size();
+    // The text without its tags, for the branch of the guidance that leaves them out.
+    std::vector<int32_t> untagged_ids;
+    if (dit_.guided() && model_->boolean("irodori-tts.text.tags") && Sampler::tags_guided(k.guidance)) {
+        const std::optional<std::string> untagged = strip_tags(continuation ? join_texts(original, text, normalizer_) : normalized);
+        if (untagged) untagged_ids = tokens(*untagged, most, "the text without its tags", "text");
+    }
+    // A caption is tokenized as it is, after <s>, as the runtime's caption tokenizer takes it.
+    const std::vector<int32_t> caption_ids =
+        k.caption.empty() ? std::vector<int32_t>() : tokens(k.caption, (int) model_->u32("irodori-tts.caption.max_tokens"), "the caption", k.caption_option);
+    const std::vector<int32_t> style_ids =
+        k.style.empty() ? std::vector<int32_t>() : tokens(k.style, (int) model_->u32("irodori-tts.style.max_tokens"), "the style caption", "instructions");
+    Graph g;
+    ggml_tensor * state = text_.build(g, ids);
+    g.output(state);
+    ggml_tensor * untagged_state = untagged_ids.empty() ? nullptr : text_.build(g, untagged_ids);
+    ggml_tensor * caption_state = caption_ids.empty() ? nullptr : text_.build(g, caption_ids, Condition::Caption);
+    ggml_tensor * style_state = style_ids.empty() ? nullptr : text_.build(g, style_ids, Condition::Style);
+    for (ggml_tensor * s : {untagged_state, caption_state, style_state}) {
+        if (s) g.output(s);
+    }
+    std::vector<DurationGraph> durations;
+    if (predict) {
+        // The speaker's summary is its condition's first token, or the learned null speaker without a reference.
+        ggml_tensor * summary = k.reference ? g.input(std::vector<float>(voice.speaker.begin(), voice.speaker.begin() + speaker_.dim()), speaker_.dim())
+                                            : model_->tensor("duration.null_speaker");
+        const auto run = [&](const std::vector<int32_t> & tokens, ggml_tensor * text_state) {
+            durations.push_back(duration_.build(g, text_state, tokens, summary, caption_state, style_state));
+            for (ggml_tensor * out : {durations.back().sum, durations.back().frames, durations.back().rates, durations.back().units}) {
+                if (out) g.output(out);
+            }
+        };
+        run(ids, state);
+        if (continuation) {
+            // The runtime predicts a continuation's length from its text alone, which falls short of the speech the
+            // model makes of it after the audio it follows: chained a sentence at a time, each sentence ran past its
+            // length and the last of a paragraph went unspoken (v5-Small, 6 paragraphs, 2 voices, 2 seeds on
+            // 2026-12-08). The frames the predictor gives the two texts joined, less those of the original text
+            // alone, are its length within them, and lost no sentence. The predictor gives a text fewer frames for each
+            // sentence the nearer its speech comes to the training clip, so that difference shrinks there: after
+            // 54.8 s of speech it gave two sentences 99 and 141 frames where each alone takes 123 and 187, and their
+            // ends were cut off (v5-Small-MF Q8_0, 2026-12-16). The longer of the two lengths is the continuation's.
+            const std::vector<int32_t> before = tokens(normalize_text(original, normalizer_), most, "the original text", "original_text");
+            run(before, text_.build(g, before));
+            run(own, text_.build(g, own));
         }
-        // The caption is tokenized as it is, after <s>, as the runtime's caption tokenizer takes it.
-        std::vector<int32_t> caption_ids;
-        if (!caption.empty()) {
-            caption_ids = tokenizer_.encode(caption);
-            caption_tokens = (int) caption_ids.size();
-            const int most = (int) model_->u32("irodori-tts.caption.max_tokens");
-            if (caption_tokens > most) {
-                throw Error(Fault::OutOfRange, "the instructions are " + std::to_string(caption_tokens) + " tokens long and Irodori-TTS takes at most " +
-                                                   std::to_string(most) + "; shorten them",
-                            "instructions");
+    }
+    g.compute(backend_, allocr_);
+    c.text = Graph::read(state);
+    if (untagged_state) {
+        c.untagged = Graph::read(untagged_state);
+        c.untagged_tokens = (int) untagged_ids.size();
+    }
+    if (caption_state) {
+        c.caption = Graph::read(caption_state);
+        c.caption_tokens = (int) caption_ids.size();
+    }
+    if (style_state) {
+        c.style = Graph::read(style_state);
+        c.style_tokens = (int) style_ids.size();
+    }
+    if (!durations.empty()) {
+        p.predicted = duration_.predicted_sum(durations[0]);
+        if (continuation) p.predicted = std::max(p.predicted - duration_.predicted_sum(durations[1]), duration_.predicted_sum(durations[2]));
+    }
+    return p;
+}
+
+std::vector<Synthesizer::Piece> Synthesizer::plan(const Request & r, const Checked & k, const Voice & voice, Stats & st) {
+    Timer t{st.text};
+    const bool continues = !r.history.empty();
+    const auto whole = [&] {
+        Prepared prepared = prepare(k, voice, r.original_text, r.text, !r.length.fixed());
+        Piece p{{0, r.text.size()}, std::move(prepared.c), prepared.predicted, {}, continues ? 1u : 0u};
+        p.length = duration_.length(r.length, p.predicted, continues);
+        return std::vector<Piece>{std::move(p)};
+    };
+    // A request chains its sentences where it can continue audio, a length is predicted, and no noise is given, which
+    // a single pass draws from.
+    if (!has_prefix() || r.length.fixed() || !r.noise.empty()) return whole();
+    const std::vector<TextSpan> spans = sentences(r.text);
+    if (spans.size() <= 1) return whole();
+    // A request takes at most the tokens one pass reads of the original text and the text together, since every piece
+    // is planned before the first audio, in time that grows with the text.
+    tokens(continues ? join_texts(r.original_text, r.text, normalizer_) : normalize_text(r.text, normalizer_), text_.max_tokens(),
+           continues ? "the original text and the text together" : "the text", continues ? "original_text" : "text");
+    const int clip = (int) model_->u32("irodori-tts.prefix.clip_frames");
+    // The frames a piece speaks, where its length is within the bounds.
+    const auto frames = [&](const Piece & p) { return std::max<double>(duration_.shortest_frames(), duration_.scaled_frames(r.length, p.predicted)); };
+    std::vector<Piece> out;
+    // The frames of each part of the audio before the next piece: the request's own, then each piece's length, which
+    // bounds the audio the piece keeps.
+    std::vector<double> spoken;
+    if (continues) spoken.push_back((double) (r.history.size() / codec_.latent_dim()));
+    const auto last = [&](size_t parts) { return std::accumulate(spoken.end() - (std::ptrdiff_t) parts, spoken.end(), 0.0); };
+    // A piece continues the most recent parts whose audio fits the training clip whole with its own, and reads their text
+    // alone. Given the text of audio cut from the history, the model speaks some of it again in place of its own: a story
+    // of 14 sentences, 99.8 s, each later piece reading all the text before it, was heard with a CER of 49.29%, and of
+    // 17.35% reading the text of what it heard alone (v5-Small-MF Q8_0, eight seeds, 2026-12-16). The part just before
+    // the piece is heard however long, cut as the runtime cuts a history: the request's own audio before the first
+    // sentence, and a piece only where the sizes below meet a sentence longer than half the clip.
+    const auto piece = [&](TextSpan span, size_t heard) {
+        const bool own = continues && heard == spoken.size();
+        const size_t begin = own ? 0 : heard == 0 ? span.begin : out[out.size() - heard].span.begin;
+        const std::string before = (own ? r.original_text : std::string()) + r.text.substr(begin, span.begin - begin);
+        Prepared prepared = prepare(k, voice, before, r.text.substr(span.begin, span.end - span.begin), true);
+        return Piece{span, std::move(prepared.c), prepared.predicted, {}, heard};
+    };
+    // A piece is sized hearing the part before it alone. It then hears the most parts that fit the clip with the length
+    // it takes after them, which the predictor gives anew from their text.
+    const auto add = [&](Piece p) {
+        size_t heard = p.heard;
+        while (heard < spoken.size() && last(heard + 1) + frames(p) <= clip) heard++;
+        for (; heard > p.heard; heard--) {
+            Piece more = piece(p.span, heard);
+            if (last(heard) + frames(more) > clip) continue;
+            p = std::move(more);
+            break;
+        }
+        p.length = duration_.length(r.length, p.predicted, continues || !out.empty());
+        spoken.push_back(p.length.frames);
+        out.push_back(std::move(p));
+    };
+    const auto between = [&](size_t first, size_t end) { return TextSpan{spans[first].begin, spans[end - 1].end}; };
+    // The first sentence is spoken alone, so that its audio comes as soon as one sentence's; each later piece continues
+    // the audio before it, all the rest at once where it fits the clip with the piece before it, and otherwise in pieces
+    // of at most half the clip, each of which then hears the piece before it whole.
+    add(piece(between(0, 1), spoken.size()));
+    const double half = clip / 2.0;
+    for (size_t next = 1; next < spans.size();) {
+        Piece rest = piece(between(next, spans.size()), 1);
+        size_t end = spans.size();
+        if (frames(rest) > duration_.longest_frames(true) || last(1) + frames(rest) > clip) {
+            end = next + 1;
+            rest = piece(between(next, end), 1);
+            while (end < spans.size()) {
+                Piece longer = piece(between(next, end + 1), 1);
+                if (frames(longer) > half) break;
+                rest = std::move(longer);
+                end++;
             }
         }
-        Graph g;
-        ggml_tensor * state = text_.build(g, ids);
-        g.output(state);
-        ggml_tensor * caption_condition = caption.empty() ? nullptr : text_.build(g, caption_ids, Condition::Caption);
-        if (caption_condition) g.output(caption_condition);
-        // The runtime runs the duration predictor only when no length is fixed.
-        ggml_tensor * sum = nullptr;
-        if (!r.length.fixed()) {
-            // The speaker's summary is its condition's first token, or the learned null speaker without a reference.
-            ggml_tensor * summary = reference ? g.input(std::vector<float>(voice.speaker.begin(), voice.speaker.begin() + speaker_.dim()), speaker_.dim())
-                                              : model_->tensor("duration.null_speaker");
-            sum = duration_.build(g, state, summary, caption_condition);
-            g.output(sum);
-        }
-        g.compute(backend_, allocr_);
-        text_state = Graph::read(state);
-        if (caption_condition) caption_state = Graph::read(caption_condition);
-        if (sum) predicted = Graph::read(sum)[0];
+        add(std::move(rest));
+        next = end;
     }
-    const Length length = duration_.length(r.length, predicted);
-    const int frames = length.frames;
+    return out;
+}
+
+std::vector<float> Synthesizer::pass(const Request & r, const Checked & k, const Voice & voice, const Piece & piece,
+                                     const std::vector<float> & preceding, bool first, const AudioSink & sink, Stats & st,
+                                     std::chrono::steady_clock::time_point start) {
+    const int latent_dim = codec_.latent_dim();
+    const bool continuation = !preceding.empty();
+    Conditions c = piece.c;
+    const int frames = piece.length.frames;
+    std::vector<float> history;
+    if (continuation) {
+        // The most recent history that fits the training clip with the target, as the runtime's _crop_histories() keeps it.
+        Timer t{st.text};
+        const int total = (int) (preceding.size() / latent_dim);
+        const int recent = std::min(total, (int) model_->u32("irodori-tts.prefix.max_frames"));
+        const int kept = std::min(recent, (int) model_->u32("irodori-tts.prefix.clip_frames") - frames);
+        history.assign(preceding.end() - (std::ptrdiff_t) recent * latent_dim, preceding.end());
+        const std::vector<float> cropped(history.end() - (std::ptrdiff_t) kept * latent_dim, history.end());
+        if (kept > 0) {
+            Graph g;
+            ggml_tensor * state = prefix_->build(g, cropped);
+            g.output(state);
+            g.compute(backend_, allocr_);
+            c.prefix = Graph::read(state);
+            c.prefix_tokens = (int) state->ne[1];
+        }
+        c.prefix_patch = prefix_->patch_size();
+        c.target_start = kept;
+    }
     std::vector<float> x;
     {
         Timer t{st.sampling};
-        Conditions c{text_state, tokens, voice.speaker, voice.speaker_tokens, {}, caption_state, caption_tokens};
-        const size_t n = (size_t) frames * codec_.latent_dim(), m = guidance.speaker_noise ? voice.speaker.size() : 0;
+        const size_t n = (size_t) frames * latent_dim, m = k.guidance.speaker_noise ? voice.speaker.size() : 0;
         std::vector<float> noise = r.noise, speaker_draw = r.speaker_noise;
         if (noise.empty()) {
             // The runtime draws the speaker's noise after the latent's from the same generator.
@@ -199,34 +416,68 @@ size_t Synthesizer::synthesize(const Request & r, const Voice & voice, const Aud
             noise.resize(n);
         }
         if (noise.size() != n || speaker_draw.size() != m) {
-            throw std::runtime_error("the given noise has " + std::to_string(noise.size() / codec_.latent_dim()) + " frames and the speech " +
+            throw std::runtime_error("the given noise has " + std::to_string(noise.size() / latent_dim) + " frames and the speech " +
                                      std::to_string(frames) + ", or its speaker noise " + std::to_string(speaker_draw.size()) + " values where " +
                                      std::to_string(m) + " are wanted");
         }
-        if (guidance.speaker_noise) c.speaker_noise = speaker_noise(speaker_draw, voice.speaker);
-        x = sampler_.sample(c, std::move(noise), frames, steps, guidance, r.progress);
+        if (k.guidance.speaker_noise) c.speaker_noise = speaker_noise(speaker_draw, voice.speaker);
+        // The first pass reports its progress, before any audio; a later one only asks whether to stop.
+        const std::function<bool(double)> progress =
+            first ? r.progress : std::function<bool(double)>([&](double) { return !(r.stopped && r.stopped()); });
+        x = sampler_.sample(c, std::move(noise), frames, k.steps, k.guidance, progress);
     }
-    if (x.empty()) return 0;
-    int64_t samples = length.samples;
-    if (!tail.keep) {
-        const int flat = tail.flattening_point(x, frames, codec_.latent_dim());
+    if (x.empty()) return {};
+    int64_t samples = piece.length.samples;
+    if (!k.tail.keep) {
+        const int flat = k.tail.flattening_point(x, frames, latent_dim);
         if (flat > 0) samples = std::min(samples, (int64_t) flat * codec_.hop());
     }
-
-    size_t emitted = 0;
     {
         Timer t{st.codec};
-        const WindowRule rule = window_rule(codec_.hop(), codec_.sample_rate(), codec_.decoder_margin());
-        codec_.decode(x, samples, [&](const DecodeProgress & p) { return next_window(rule, p); }, [&](const float * s, size_t n) {
-            if (emitted == 0) st.first_audio = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            emitted += n;
-            return sink(s, n);
-        });
+        // The runtime decodes a continuation after the last second of its history, which the decoder's receptive field
+        // reaches, and leaves that second out of the audio.
+        const int context = continuation ? std::min((int) (history.size() / latent_dim), (int) model_->u32("irodori-tts.prefix.decode_frames")) : 0;
+        std::vector<float> latent(history.end() - (std::ptrdiff_t) context * latent_dim, history.end());
+        latent.insert(latent.end(), x.begin(), x.end());
+        int64_t skip = (int64_t) context * codec_.hop();
+        bool stopped = false;
+        const WindowRule rule = window_rule(codec_.hop(), codec_.sample_rate(), codec_.decoder_margin(r.decoder));
+        codec_.decode(latent, skip + samples, [&](const DecodeProgress & p) { return next_window(rule, p); }, [&](const float * s, size_t n) {
+            const size_t skipped = (size_t) std::min<int64_t>(skip, (int64_t) n);
+            skip -= (int64_t) skipped;
+            if (skipped == n) return true;
+            if (st.samples == 0) st.first_audio = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            st.samples += n - skipped;
+            stopped = !sink(s + skipped, n - skipped);
+            return !stopped;
+        }, r.decoder);
+        if (stopped) return {};
     }
-    st.tokens = tokens;
-    st.frames = frames;
-    st.samples = emitted;
-    return emitted;
+    st.frames += frames;
+    // The frames that hold the audio kept, which a later piece continues, as the runtime's caller keeps them.
+    x.resize((size_t) ((samples + codec_.hop() - 1) / codec_.hop()) * latent_dim);
+    return x;
+}
+
+size_t Synthesizer::synthesize(const Request & r, const Voice & voice, const AudioSink & sink, Stats * stats) {
+    const Checked k = check(r, voice);
+    Stats local;
+    Stats & st = stats ? *stats : local;
+    st = Stats{};
+    const auto start = std::chrono::steady_clock::now();
+    const std::vector<Piece> pieces = plan(r, k, voice, st);
+    // The latent of each part of the audio before the next piece: the request's own, then each piece's.
+    std::vector<std::vector<float>> spoken;
+    if (!r.history.empty()) spoken.push_back(r.history);
+    for (size_t i = 0; i < pieces.size(); i++) {
+        std::vector<float> preceding;
+        for (size_t j = spoken.size() - pieces[i].heard; j < spoken.size(); j++) preceding.insert(preceding.end(), spoken[j].begin(), spoken[j].end());
+        std::vector<float> x = pass(r, k, voice, pieces[i], preceding, i == 0, sink, st, start);
+        if (x.empty()) break;
+        spoken.push_back(std::move(x));
+    }
+    st.tokens = (int) tokenizer_.encode(normalize_text(r.text, normalizer_)).size();
+    return st.samples;
 }
 
 }  // namespace irodori

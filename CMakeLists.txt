@@ -13,7 +13,29 @@ endif()
 # ggml is linked in statically, so that a release is speech beside the shared libspeech and needs no library of ggml.
 option(BUILD_SHARED_LIBS "Build ggml as shared libraries" OFF)
 # The shared libspeech links the same static libraries as the executables.
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if (NOT EMSCRIPTEN)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+# A build configured with Emscripten's emcmake is the library alone, as WebAssembly for a page's Worker (wasm/). Its C++
+# throws and catches as every build does, with WebAssembly's exceptions, which Chrome 95, Firefox 100 and Safari 15.2
+# and later run; without them Emscripten aborts at the first throw. Emscripten's toolchain names the processor x86,
+# for projects that read a 32-bit platform from it, and ggml compiles its SIMD128 code only for a processor named wasm;
+# for any other it falls back to its generic C. ggml repacks weights only for instructions of x86, Arm and RISC-V,
+# and its repacking code, never run in WebAssembly, was 50 KB of the 410 KB of a gzipped module of Silero VAD
+# (Emscripten 7.0.0, 2026-11-21). With SPEECH_WASM_THREADS every file, ggml's included, is compiled for threads, since
+# wasm-ld links no file compiled without atomics into a module of shared memory.
+if (EMSCRIPTEN)
+    option(SPEECH_WASM_THREADS "Build the WebAssembly library with threads, which a page runs only cross-origin isolated" OFF)
+    set(CMAKE_SYSTEM_PROCESSOR wasm32)
+    set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+    set(GGML_CPU_REPACK OFF CACHE BOOL "" FORCE)
+    add_compile_options(-fwasm-exceptions)
+    add_link_options(-fwasm-exceptions)
+    if (SPEECH_WASM_THREADS)
+        add_compile_options(-pthread)
+        add_link_options(-pthread)
+    endif()
+endif()
 # CI builds the submodule's ggml once, installs it with static libraries, and reuses it while the
 # submodule's commit stays the same; Vulkan's shaders alone take minutes to compile.
 option(SPEECH_INSTALLED_GGML "Link a ggml installed from the submodule, found through CMAKE_PREFIX_PATH" OFF)
@@ -40,6 +62,7 @@ add_library(speechcommon STATIC
     src/common/storage.cpp
     src/common/quantize.cpp
     src/common/backend.cpp
+    src/common/cpu-quota.cpp
     src/common/wav.cpp
     src/common/args.cpp
     src/common/language.cpp
@@ -54,8 +77,13 @@ add_library(speechcommon STATIC
     src/common/expert-placement.cpp
     src/common/sampling.cpp
     src/common/sentence-segments.cpp
+    src/common/text-cuts.cpp
+    src/common/python-round.cpp
     src/common/log.cpp
+    src/common/modernbert.cpp
+    src/common/energy-split.cpp
     src/common/qwen3-decoder.cpp
+    src/common/qwen35-decoder.cpp
     src/common/qwen2-tokenizer.cpp
     src/common/added-vocabulary.cpp
     src/common/utf8.cpp
@@ -63,13 +91,57 @@ add_library(speechcommon STATIC
 )
 target_include_directories(speechcommon PUBLIC src/common)
 target_link_libraries(speechcommon PUBLIC ggml::ggml)
+# ggml's installed CMake package sets GGML_SHARED_LIB and GGML_BACKEND_DL as variables without propagating them on the
+# imported target.
+if (SPEECH_INSTALLED_GGML)
+    if (GGML_SHARED_LIB)
+        target_compile_definitions(speechcommon PUBLIC GGML_SHARED)
+    endif()
+    if (GGML_BACKEND_DL)
+        target_compile_definitions(speechcommon PUBLIC GGML_BACKEND_DL)
+    endif()
+endif()
 # A file of a newer layout is refused naming the release that reads it and this one.
 target_compile_definitions(speechcommon PRIVATE SPEECH_VERSION="${PROJECT_VERSION}")
 if (WIN32)
     target_link_libraries(speechcommon PUBLIC shell32)
 endif()
 
-add_library(qwen3tts STATIC
+# The families the library runs, by their folders in src/families/, each with its engine, src/engines/<family>-engine.cpp.
+# A WebAssembly build takes the ones SPEECH_WASM_FAMILIES names, so that a page fetches the code of the models it runs
+# and no more; every other build takes them all, which speech and the checks need.
+set(SPEECH_ALL_FAMILIES qwen3-tts irodori-tts drama3 haru fastconformer kanaria qwen3-asr nemotron-transcribe cohere-transcribe silero-vad sortformer semamba)
+if (EMSCRIPTEN)
+    set(SPEECH_WASM_FAMILIES silero-vad CACHE STRING "The families of the WebAssembly build, by their folders in src/families/, or all")
+    if (SPEECH_WASM_FAMILIES STREQUAL "all")
+        set(SPEECH_FAMILIES ${SPEECH_ALL_FAMILIES})
+    else()
+        set(SPEECH_FAMILIES ${SPEECH_WASM_FAMILIES})
+    endif()
+    if (NOT SPEECH_FAMILIES)
+        message(FATAL_ERROR "SPEECH_WASM_FAMILIES names no family; name one or more of ${SPEECH_ALL_FAMILIES}, or all")
+    endif()
+    foreach(family ${SPEECH_FAMILIES})
+        if (NOT family IN_LIST SPEECH_ALL_FAMILIES)
+            message(FATAL_ERROR "SPEECH_WASM_FAMILIES names ${family}, which is not a family; the families are ${SPEECH_ALL_FAMILIES}, or all")
+        endif()
+    endforeach()
+else()
+    set(SPEECH_FAMILIES ${SPEECH_ALL_FAMILIES})
+endif()
+# A family's code is the library of its folder's name without dashes, made only where the build takes the family. Code
+# names the family in its includes ("qwen3-tts/codec.h"), since several families have a codec.h.
+function(speech_family family)
+    if (NOT family IN_LIST SPEECH_FAMILIES)
+        return()
+    endif()
+    string(REPLACE "-" "" target ${family})
+    add_library(${target} STATIC ${ARGN})
+    target_include_directories(${target} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/families)
+    target_link_libraries(${target} PUBLIC speechcommon)
+endfunction()
+
+speech_family(qwen3-tts
     src/families/qwen3-tts/layout.cpp
     src/families/qwen3-tts/codec.cpp
     src/families/qwen3-tts/talker.cpp
@@ -78,11 +150,8 @@ add_library(qwen3tts STATIC
     src/families/qwen3-tts/graph-sampler.cpp
     src/families/qwen3-tts/synthesizer.cpp
 )
-# Code names the family in its includes ("qwen3-tts/codec.h"), since both families have a codec.h.
-target_include_directories(qwen3tts PUBLIC src/families)
-target_link_libraries(qwen3tts PUBLIC speechcommon)
 
-add_library(irodoritts STATIC
+speech_family(irodori-tts
     src/families/irodori-tts/layout.cpp
     src/families/irodori-tts/text-normalizer.cpp
     src/families/irodori-tts/tokenizer.cpp
@@ -91,37 +160,65 @@ add_library(irodoritts STATIC
     src/families/irodori-tts/loudness.cpp
     src/families/irodori-tts/codec.cpp
     src/families/irodori-tts/reference.cpp
-    src/families/irodori-tts/speaker-encoder.cpp
+    src/families/irodori-tts/latent-encoder.cpp
     src/families/irodori-tts/duration.cpp
     src/families/irodori-tts/dit.cpp
     src/families/irodori-tts/sampler.cpp
     src/families/irodori-tts/synthesizer.cpp
     src/families/irodori-tts/voice-file.cpp
 )
-target_include_directories(irodoritts PUBLIC src/families)
-target_link_libraries(irodoritts PUBLIC speechcommon)
 
 # FastConformer speech recognition (NVIDIA NeMo): the family.
-add_library(fastconformer STATIC
+speech_family(fastconformer
     src/families/fastconformer/layout.cpp
     src/families/fastconformer/encoder.cpp
     src/families/fastconformer/transducer.cpp
-    src/families/fastconformer/lstm.cpp
     src/families/fastconformer/kda.cpp
     src/families/fastconformer/decoder-step.cpp
     src/families/fastconformer/decoder.cpp
     src/families/fastconformer/tdt.cpp
+    src/families/fastconformer/boosting.cpp
+    src/families/fastconformer/words.cpp
     src/families/fastconformer/alsd.cpp
     src/families/fastconformer/rnnt-greedy.cpp
+    src/families/fastconformer/ctc.cpp
     src/families/fastconformer/detokenizer.cpp
+    src/families/fastconformer/sentencepiece.cpp
     src/families/fastconformer/times.cpp
     src/families/fastconformer/recognizer.cpp
+    src/families/fastconformer/vocabulary.cpp
+    src/families/fastconformer/guard.cpp
 )
-target_include_directories(fastconformer PUBLIC src/families)
-target_link_libraries(fastconformer PUBLIC speechcommon)
+
+# Kanaria speech recognition (Parakeet Inc.): the family.
+speech_family(kanaria
+    src/families/kanaria/layout.cpp
+    src/families/kanaria/frontend.cpp
+    src/families/kanaria/encoder.cpp
+    src/families/kanaria/transducer.cpp
+    src/families/kanaria/recognizer.cpp
+)
+
+# Cohere Transcribe speech recognition (Cohere Labs): the family.
+speech_family(cohere-transcribe
+    src/families/cohere-transcribe/layout.cpp
+    src/families/cohere-transcribe/frontend.cpp
+    src/families/cohere-transcribe/encoder.cpp
+    src/families/cohere-transcribe/decoder.cpp
+    src/families/cohere-transcribe/text.cpp
+    src/families/cohere-transcribe/heads.cpp
+    src/families/cohere-transcribe/alignment.cpp
+    src/families/cohere-transcribe/tokenizer.cpp
+    src/families/cohere-transcribe/words.cpp
+    src/families/cohere-transcribe/recognizer.cpp
+)
+# The alignment computes as PyTorch and NumPy do, every product and sum rounded on its own.
+if(NOT MSVC)
+    set_source_files_properties(src/families/cohere-transcribe/alignment.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
 
 # Qwen3-ASR speech recognition (Qwen): the family.
-add_library(qwen3asr STATIC
+speech_family(qwen3-asr
     src/families/qwen3-asr/layout.cpp
     src/families/qwen3-asr/frontend.cpp
     src/families/qwen3-asr/encoder.cpp
@@ -132,37 +229,41 @@ add_library(qwen3asr STATIC
     src/families/qwen3-asr/split.cpp
     src/families/qwen3-asr/recognizer.cpp
 )
-target_include_directories(qwen3asr PUBLIC src/families)
-target_link_libraries(qwen3asr PUBLIC speechcommon)
 
 # Silero VAD speech detection (Silero Team): the family.
-add_library(silerovad STATIC
+speech_family(silero-vad
     src/families/silero-vad/layout.cpp
     src/families/silero-vad/network.cpp
     src/families/silero-vad/regions.cpp
     src/families/silero-vad/detector.cpp
 )
-target_include_directories(silerovad PUBLIC src/families)
-target_link_libraries(silerovad PUBLIC speechcommon)
 
-add_library(sortformer STATIC
+speech_family(sortformer
     src/families/sortformer/layout.cpp
     src/families/sortformer/segments.cpp
     src/families/sortformer/diarizer.cpp
 )
-target_include_directories(sortformer PUBLIC src/families)
-target_link_libraries(sortformer PUBLIC speechcommon)
 # The speaker cache's scores and the segments' times are float32 arithmetic whose roundings decide which frames the cache
 # keeps and whether two padded segments meet, rounded after each operation as torch rounds them: a fused multiply-add
 # moves a value by a unit in its last place. GCC fuses across statements by default and Clang within one; MSVC's
 # /fp:precise does not fuse.
 if (NOT MSVC)
-    target_compile_options(sortformer PRIVATE -ffp-contract=off)
     set_source_files_properties(src/common/sortformer-cache.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+    if (TARGET sortformer)
+        target_compile_options(sortformer PRIVATE -ffp-contract=off)
+    endif()
 endif()
 
+# NVIDIA NemotronLabs RE-USE speech enhancement (NVIDIA): the family of SEMamba.
+speech_family(semamba
+    src/families/semamba/layout.cpp
+    src/families/semamba/stft.cpp
+    src/families/semamba/network.cpp
+    src/families/semamba/enhancer.cpp
+)
+
 # NVIDIA Nemotron 3.5 Transcribe speech recognition (NVIDIA): the family.
-add_library(nemotrontranscribe STATIC
+speech_family(nemotron-transcribe
     src/families/nemotron-transcribe/layout.cpp
     src/families/nemotron-transcribe/tokenizer.cpp
     src/families/nemotron-transcribe/encoder.cpp
@@ -177,15 +278,13 @@ add_library(nemotrontranscribe STATIC
     src/families/nemotron-transcribe/alignment.cpp
     src/families/nemotron-transcribe/timing.cpp
 )
-target_include_directories(nemotrontranscribe PUBLIC src/families)
 # The alignment computes as NumPy and PyTorch do, every product and sum rounded on its own.
 if(NOT MSVC)
     set_source_files_properties(src/families/nemotron-transcribe/alignment.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
-target_link_libraries(nemotrontranscribe PUBLIC speechcommon)
 
 # Fish Audio Drama 3 speech synthesis (Fish Audio): the family.
-add_library(drama3 STATIC
+speech_family(drama3
     src/families/drama3/layout.cpp
     src/families/drama3/codec.cpp
     src/families/drama3/sampler.cpp
@@ -197,24 +296,91 @@ add_library(drama3 STATIC
     src/families/drama3/voice-file.cpp
     src/families/drama3/placement.cpp
 )
-target_include_directories(drama3 PUBLIC src/families)
-target_link_libraries(drama3 PUBLIC speechcommon)
+
+# Haru full-duplex spoken dialogue (higurashi): the family.
+speech_family(haru
+    src/families/haru/layout.cpp
+    src/families/haru/codec.cpp
+    src/families/haru/head.cpp
+    src/families/haru/sampler.cpp
+    src/families/haru/detokenizer.cpp
+    src/families/haru/prompt.cpp
+    src/families/haru/dialogue.cpp
+    src/families/haru/voice-file.cpp
+)
 
 # The C API, include/speech.h, twice: static for the executables, so that each stays one file, and shared as
 # libspeech for bindings and other programs. On Windows the two would both write speech.lib, the static one as
-# the library and the shared one as its import library, hence speech-static.
-set(SPEECH_SOURCES src/api/speech.cpp src/api/info.cpp src/api/request.cpp src/api/detection.cpp src/api/diarization.cpp src/api/voice.cpp
-    src/engines/qwen3-tts-engine.cpp src/engines/irodori-tts-engine.cpp src/engines/drama3-engine.cpp src/engines/fastconformer-engine.cpp
-    src/engines/qwen3-asr-engine.cpp src/engines/nemotron-transcribe-engine.cpp src/engines/silero-vad-engine.cpp src/engines/sortformer-engine.cpp)
+# the library and the shared one as its import library, hence speech-static. The table of families in
+# src/api/speech.cpp holds the line of each family the build takes, which SPEECH_FAMILY_<FAMILY> marks.
+set(SPEECH_SOURCES src/api/speech.cpp src/api/info.cpp src/api/request.cpp src/api/detection.cpp src/api/diarization.cpp src/api/enhancement.cpp src/api/dialogue.cpp src/api/voice.cpp)
+set(SPEECH_FAMILY_LIBRARIES "")
+set(SPEECH_FAMILY_DEFINITIONS "")
+foreach(family ${SPEECH_FAMILIES})
+    list(APPEND SPEECH_SOURCES src/engines/${family}-engine.cpp)
+    string(REPLACE "-" "" library ${family})
+    list(APPEND SPEECH_FAMILY_LIBRARIES ${library})
+    string(MAKE_C_IDENTIFIER "SPEECH_FAMILY_${family}" definition)
+    string(TOUPPER ${definition} definition)
+    list(APPEND SPEECH_FAMILY_DEFINITIONS ${definition})
+endforeach()
+set_source_files_properties(src/api/speech.cpp PROPERTIES COMPILE_DEFINITIONS "${SPEECH_FAMILY_DEFINITIONS}")
+
+# A WebAssembly build makes the C API once, as libspeech.js and libspeech.wasm (libspeech-threads.js and .wasm with
+# threads), an ES module for a Worker that wasm/speech.mjs wraps, and nothing else: the executables and the checks run
+# processes, terminals, devices and the network, which a browser does not give them. The module exports every function
+# speech.h declares, and Emscripten's file system with WORKERFS, which reads a model from a Blob as it is asked, so
+# that the weights are held once, in the module's memory. The memory grows as the model needs, up to the 4 GB a
+# 32-bit address reaches, or 1 GB with threads: Safari on iOS counts a shared memory's maximum against the memory of the
+# process as it makes it, and refused one of 2 GB on iOS 16.2. The module with threads starts a Worker for each of the
+# browser's logical processors before it runs, since a thread that the library starts while it computes would wait for
+# a Worker to start, which it cannot until the module returns; a thread past them fails to start rather than waits.
+# Emscripten gives the stack 64 KB, and ggml builds a graph by recursing once for each node of its longest chain:
+# RE-USE's graph on 2 s of audio overflowed 64 KB and ran in 128 KB (Emscripten 7.0.0, 2026-11-21). The stack is 1 MB,
+# as on Windows' main thread, the least the library runs on in a native build.
+if (EMSCRIPTEN)
+    if (SPEECH_WASM_THREADS)
+        set(output libspeech-threads)
+        set(memory -sMAXIMUM_MEMORY=1GB -sPTHREAD_POOL_SIZE=navigator.hardwareConcurrency -sPTHREAD_POOL_SIZE_STRICT=2)
+    else()
+        set(output libspeech)
+        set(memory -sMAXIMUM_MEMORY=4GB)
+    endif()
+    file(STRINGS include/speech.h api_lines REGEX "^SPEECH_API .*speech_[a-z0-9_]+\\(")
+    set(exports _malloc _free)
+    foreach(line ${api_lines})
+        string(REGEX MATCH "speech_[a-z0-9_]+\\(" name "${line}")
+        string(REPLACE "(" "" name "${name}")
+        list(APPEND exports _${name})
+    endforeach()
+    list(JOIN exports "," exports)
+    add_executable(speech-wasm ${SPEECH_SOURCES})
+    target_include_directories(speech-wasm PRIVATE include src/engines)
+    target_link_libraries(speech-wasm PRIVATE ${SPEECH_FAMILY_LIBRARIES})
+    target_compile_definitions(speech-wasm PRIVATE SPEECH_VERSION="${PROJECT_VERSION}")
+    set_target_properties(speech-wasm PROPERTIES OUTPUT_NAME ${output} SUFFIX .js)
+    target_link_options(speech-wasm PRIVATE
+        -sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=worker
+        -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=1MB ${memory}
+        -sEXPORTED_FUNCTIONS=${exports}
+        -sEXPORTED_RUNTIME_METHODS=FS,WORKERFS,UTF8ToString,stringToNewUTF8,HEAPU8,HEAP32,HEAPU32,HEAPF32,HEAPF64,HEAP64
+        -lworkerfs.js)
+    # The module that wraps the library, the page that tries it and the server that serves the page cross-origin
+    # isolated go beside it, as a release's archive holds them.
+    foreach(file speech.mjs wav.mjs worker.mjs page.mjs index.html serve.py)
+        configure_file(wasm/${file} ${CMAKE_CURRENT_BINARY_DIR}/${file} COPYONLY)
+    endforeach()
+    return()
+endif()
 
 add_library(speech-static STATIC ${SPEECH_SOURCES})
 target_include_directories(speech-static PUBLIC include PRIVATE src/engines)
-target_link_libraries(speech-static PUBLIC qwen3tts irodoritts drama3 fastconformer qwen3asr nemotrontranscribe silerovad sortformer)
+target_link_libraries(speech-static PUBLIC ${SPEECH_FAMILY_LIBRARIES})
 target_compile_definitions(speech-static PRIVATE SPEECH_VERSION="${PROJECT_VERSION}")
 
 add_library(speech SHARED ${SPEECH_SOURCES})
 target_include_directories(speech PUBLIC include PRIVATE src/engines)
-target_link_libraries(speech PRIVATE qwen3tts irodoritts drama3 fastconformer qwen3asr nemotrontranscribe silerovad sortformer)
+target_link_libraries(speech PRIVATE ${SPEECH_FAMILY_LIBRARIES})
 target_compile_definitions(speech PRIVATE SPEECH_BUILD_SHARED SPEECH_VERSION="${PROJECT_VERSION}" INTERFACE SPEECH_SHARED)
 set_target_properties(speech PROPERTIES C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 # The shared library's SOVERSION is the C API's major version, which speech.h defines and nothing else repeats.
@@ -264,17 +430,21 @@ file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/page-files.cpp CONTENT "@SPEEC
 # ggml linked in. The target is speech-cli since the shared library holds the name speech. It has two dependencies
 # besides ggml, each a single header vendored with its license: cpp-httplib for `speech serve`, in vendor/cpp-httplib from
 # yhirose/cpp-httplib at commit cf3693cb5cc0d39b0e6f4122ba89bda9edb5ac6b (v0.59.0), and miniaudio for the microphone of
-# `speech asr --live`, in vendor/miniaudio from mackron/miniaudio at commit 9634bedb5b5a2ca38c1ee7108a9358a4e233f14d
-# (v0.11.25).
+# `speech asr --live` and the microphone and audio output of `speech talk --live`, in vendor/miniaudio from
+# mackron/miniaudio at commit 9634bedb5b5a2ca38c1ee7108a9358a4e233f14d (v0.11.25).
 add_executable(speech-cli
     tools/cli/main.cpp
     tools/cli/tts.cpp
     tools/cli/asr.cpp
     tools/cli/asr-stream.cpp
     tools/cli/microphone.cpp
+    tools/cli/speaker.cpp
     tools/cli/miniaudio.c
     tools/cli/vad.cpp
     tools/cli/diarize.cpp
+    tools/cli/enhance.cpp
+    tools/cli/talk.cpp
+    tools/cli/wave-output.cpp
     tools/cli/model.cpp
     tools/cli/models.cpp
     tools/cli/quantize.cpp
@@ -288,6 +458,7 @@ add_executable(speech-cli
     ${CMAKE_CURRENT_BINARY_DIR}/catalog-json.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/page-files.cpp
     tools/common/command-line.cpp
+    tools/common/enhancement.cpp
     tools/common/json-reader.cpp
     tools/common/request-options.cpp
     tools/common/openai-error.cpp
@@ -304,20 +475,23 @@ add_executable(speech-cli
     tools/worker/inbox.cpp
     tools/server/server.cpp
     tools/server/audio-speech.cpp
+    tools/server/audio-enhancements.cpp
+    tools/server/audio-stream.cpp
     tools/server/openai-api.cpp
     tools/server/served-models.cpp
     tools/server/log.cpp
     tools/server/access.cpp
     tools/server/page.cpp
     tools/server/realtime.cpp
+    tools/server/dialogue.cpp
 )
 set_target_properties(speech-cli PROPERTIES OUTPUT_NAME speech)
 target_include_directories(speech-cli PRIVATE tools/common tools/cli tools/catalog tools/server vendor/cpp-httplib vendor/miniaudio)
 target_link_libraries(speech-cli PRIVATE speech-static)
-# miniaudio captures audio and nothing else, so that its decoders, encoders and engine stay out of speech, and without its
-# null backend, which opens "NULL Capture Device" when no real one does and gives silence, where speech asr --live is to
-# say that the microphone did not open. On macOS it links the system's audio frameworks; elsewhere it loads the system's
-# audio library when the microphone opens, so that no build needs the development packages of ALSA or PulseAudio and a
+# miniaudio captures and plays audio and nothing else, so that its decoders, encoders and engine stay out of speech, and
+# without its null backend, which opens "NULL Capture Device" when no real one does and gives silence, where speech asr
+# --live is to say that the microphone did not open. On macOS it links the system's audio frameworks; elsewhere it loads
+# the system's audio library when a device opens, so that no build needs the development packages of ALSA or PulseAudio and a
 # Linux release needs no audio library to start.
 target_compile_definitions(speech-cli PRIVATE MA_NO_DECODING MA_NO_ENCODING MA_NO_GENERATION MA_NO_ENGINE MA_NO_NODE_GRAPH
                            MA_NO_RESOURCE_MANAGER MA_NO_NULL)
@@ -343,6 +517,9 @@ target_link_libraries(resample-check PRIVATE speechcommon)
 
 add_executable(unicode-check checks/common/unicode-check.cpp)
 target_link_libraries(unicode-check PRIVATE speechcommon)
+
+add_executable(cpu-quota-check checks/common/cpu-quota-check.cpp)
+target_link_libraries(cpu-quota-check PRIVATE speechcommon)
 
 add_executable(qwen3-tts-codec-check checks/qwen3-tts/qwen3-tts-codec-check.cpp)
 target_include_directories(qwen3-tts-codec-check PRIVATE checks)
@@ -401,6 +578,7 @@ target_link_libraries(quantize-check PRIVATE speechcommon)
 
 add_executable(speech-api-check checks/api/speech-api-check.c checks/api/speech-api-irodori.c checks/api/speech-api-drama3.c checks/api/speech-api-recognition.c
                checks/api/speech-api-detection.c checks/api/speech-api-detection-stream.c checks/api/speech-api-diarization.c
+               checks/api/speech-api-enhancement.c checks/api/speech-api-dialogue.c
                checks/api/speech-api-common.c
                checks/api/speech-api-platform.c)
 target_link_libraries(speech-api-check PRIVATE speech)
@@ -418,10 +596,32 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # The checks of FastConformer's stages.
-foreach(stage frontend encoder transducer times)
+foreach(stage frontend encoder transducer ctc times sentencepiece)
     add_executable(fastconformer-${stage}-check checks/fastconformer/fastconformer-${stage}-check.cpp)
     target_include_directories(fastconformer-${stage}-check PRIVATE checks)
     target_link_libraries(fastconformer-${stage}-check PRIVATE fastconformer)
+endforeach()
+# Haas-ASR's custom vocabulary, on the cases of reference/fastconformer/vocabulary_cases.py, the recognition with it, on
+# the dumps of dump.py --words, and the cache-aware streaming encoder and its decoding, on the dumps of
+# dump_streaming.py, which all read with the JSON reader of `speech`.
+foreach(stage vocabulary words streaming)
+    add_executable(fastconformer-${stage}-check checks/fastconformer/fastconformer-${stage}-check.cpp tools/common/json-reader.cpp)
+    target_include_directories(fastconformer-${stage}-check PRIVATE checks tools/common)
+    target_link_libraries(fastconformer-${stage}-check PRIVATE fastconformer)
+endforeach()
+
+# The checks of Kanaria's stages.
+foreach(stage frontend encoder transducer)
+    add_executable(kanaria-${stage}-check checks/kanaria/kanaria-${stage}-check.cpp)
+    target_include_directories(kanaria-${stage}-check PRIVATE checks)
+    target_link_libraries(kanaria-${stage}-check PRIVATE kanaria)
+endforeach()
+
+# The checks of Cohere Transcribe's stages, which read each dump's meta.json with the JSON reader of `speech`.
+foreach(stage frontend encoder decoder text alignment)
+    add_executable(cohere-transcribe-${stage}-check checks/cohere-transcribe/cohere-transcribe-${stage}-check.cpp tools/common/json-reader.cpp)
+    target_include_directories(cohere-transcribe-${stage}-check PRIVATE checks checks/cohere-transcribe tools/common)
+    target_link_libraries(cohere-transcribe-${stage}-check PRIVATE coheretranscribe)
 endforeach()
 
 # The checks of Qwen3-ASR's stages.
@@ -437,6 +637,9 @@ foreach(stage decoder split)
     target_link_libraries(qwen3-asr-${stage}-check PRIVATE qwen3asr)
 endforeach()
 # Times the stages of a recognition on the dumps' audio, against measure/llama-server-timing.py.
+add_executable(kanaria-timing measure/kanaria-timing.cpp)
+target_include_directories(kanaria-timing PRIVATE checks tools/common)
+target_link_libraries(kanaria-timing PRIVATE kanaria)
 add_executable(fastconformer-timing measure/fastconformer-timing.cpp)
 target_include_directories(fastconformer-timing PRIVATE checks tools/common)
 target_link_libraries(fastconformer-timing PRIVATE fastconformer)
@@ -451,6 +654,16 @@ target_link_libraries(qwen3-tts-timing PRIVATE qwen3tts)
 
 add_executable(irodori-tts-timing measure/irodori-tts-timing.cpp)
 target_link_libraries(irodori-tts-timing PRIVATE irodoritts)
+
+# Times a conversation's start and steps on a recording of the user.
+add_executable(haru-timing measure/haru-timing.cpp)
+target_include_directories(haru-timing PRIVATE checks)
+target_link_libraries(haru-timing PRIVATE haru)
+
+# Times the stages of an enhancement on a chunk of noise.
+add_executable(semamba-timing measure/semamba-timing.cpp)
+target_include_directories(semamba-timing PRIVATE checks)
+target_link_libraries(semamba-timing PRIVATE semamba)
 
 # Silero VAD's stages and regions against the dumps of reference/silero-vad/dump.py, read with the JSON reader of `speech`.
 add_executable(silero-vad-check checks/silero-vad/silero-vad-check.cpp tools/common/json-reader.cpp)
@@ -471,10 +684,46 @@ foreach(stage frontend network cache segments stream)
     target_link_libraries(sortformer-${stage}-check PRIVATE sortformer)
 endforeach()
 
+# SEMamba's stages against the dumps of reference/semamba/dump.py.
+foreach(stage stft network enhance)
+    add_executable(semamba-${stage}-check checks/semamba/semamba-${stage}-check.cpp tools/common/json-reader.cpp)
+    target_include_directories(semamba-${stage}-check PRIVATE checks tools/common)
+    target_link_libraries(semamba-${stage}-check PRIVATE semamba)
+endforeach()
+
 # Drama 3's codec against the dumps of reference/drama3/dump.py.
 add_executable(drama3-codec-check checks/drama3/drama3-codec-check.cpp)
 target_include_directories(drama3-codec-check PRIVATE checks)
 target_link_libraries(drama3-codec-check PRIVATE drama3)
+
+# Haru's codec against the dumps of reference/haru/dump.py.
+add_executable(haru-codec-check checks/haru/haru-codec-check.cpp)
+target_include_directories(haru-codec-check PRIVATE checks)
+target_link_libraries(haru-codec-check PRIVATE haru)
+
+# Haru's output and MeanFlow head against the dumps of reference/haru/dump.py.
+add_executable(haru-text-check checks/haru/haru-text-check.cpp)
+target_include_directories(haru-text-check PRIVATE checks)
+target_link_libraries(haru-text-check PRIVATE haru)
+
+add_executable(haru-head-check checks/haru/haru-head-check.cpp tools/common/json-reader.cpp)
+target_include_directories(haru-head-check PRIVATE checks tools/common)
+target_link_libraries(haru-head-check PRIVATE haru)
+
+# Haru's prompt against the cases of reference/haru/prompt_cases.py and the dumps of reference/haru/dump.py.
+add_executable(haru-prompt-check checks/haru/haru-prompt-check.cpp tools/common/json-reader.cpp)
+target_include_directories(haru-prompt-check PRIVATE checks tools/common)
+target_link_libraries(haru-prompt-check PRIVATE haru)
+
+# A whole Haru conversation against a dump of reference/haru/dump.py, its draws replayed.
+add_executable(haru-dialogue-check checks/haru/haru-dialogue-check.cpp tools/common/json-reader.cpp)
+target_include_directories(haru-dialogue-check PRIVATE checks tools/common)
+target_link_libraries(haru-dialogue-check PRIVATE haru)
+
+# Haru's text sampling against the cases of reference/haru/sampling_cases.py.
+add_executable(haru-sampling-check checks/haru/haru-sampling-check.cpp tools/common/json-reader.cpp)
+target_include_directories(haru-sampling-check PRIVATE checks tools/common)
+target_link_libraries(haru-sampling-check PRIVATE haru)
 
 # Drama 3's sampler against fish-speech's, on the cases of reference/drama3/sampling_cases.py.
 add_executable(drama3-sampler-check checks/drama3/drama3-sampler-check.cpp tools/common/json-reader.cpp)

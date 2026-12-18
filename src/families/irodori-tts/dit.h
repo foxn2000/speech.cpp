@@ -10,33 +10,46 @@
 namespace irodori {
 
 /**
- * What the DiT attends to besides the latent: the text, speaker and caption conditions, channel-first, and the noise
+ * What the DiT attends to besides the latent, channel-first: the text, speaker, caption and style conditions, the noise
  * that takes the speaker condition's place in a branch of RF's guidance, of the speaker condition's shape, when the
- * request asks for it. A request without a reference has no speaker tokens and one without a caption no caption tokens,
- * and the DiT then attends to none of them, as the runtime's masks of no_ref and of an empty caption make it.
+ * request asks for it, v5's text without its tags for the branch of the guidance that leaves them out, and the
+ * preceding audio of a continuation. A request without a reference has no speaker tokens, one without a caption no
+ * caption tokens, and so on; the DiT then attends to none of them, as the runtime's masks make it.
  */
 struct Conditions {
     std::vector<float> text;
     int text_tokens = 0;
+    std::vector<float> untagged;
+    int untagged_tokens = 0;
     std::vector<float> speaker;
     int speaker_tokens = 0;
     std::vector<float> speaker_noise;
     std::vector<float> caption;
     int caption_tokens = 0;
+    std::vector<float> style;
+    int style_tokens = 0;
+    /**
+     * The prefix encoder's states of the history, one per patch of `prefix_patch` frames, each at its first frame on
+     * the axis of positions that the target's frames take from `target_start`, the history's length, on.
+     */
+    std::vector<float> prefix;
+    int prefix_tokens = 0, prefix_patch = 0, target_start = 0;
 };
 
 /**
  * What one latent of the DiT's batch attends to besides itself. RF's guidance runs the latent again without the text,
- * without the speaker, with noise in the speaker's place, or without the caption. `scaled` says whether a request's
- * scale of the speaker's keys and values reaches the branch, which the runtime leaves off the joint guidance's branch
- * without every condition.
+ * with the text without its tags, without the speaker, with noise in the speaker's place, without the caption or
+ * without the style. `scaled` says whether a request's scale of the speaker's keys and values reaches the branch, which
+ * v4's runtime leaves off the joint guidance's branch without every condition.
  */
 struct Branch {
     enum class Speaker { Kept, Left, Noise };
     bool text = true;
+    bool tags = true;
     Speaker speaker = Speaker::Kept;
     bool scaled = true;
     bool caption = true;
+    bool style = true;
 };
 
 /** The factor of the speaker's keys and values in the first `layers` blocks, as the runtime's speaker_kv_scale applies it. */
@@ -46,32 +59,51 @@ struct SpeakerScale {
 };
 
 /**
+ * What a model's DiT gives a sampler step: RF's velocity at a time, which a request's guidance combines over branches;
+ * MeanFlow's mean velocity over the step's interval; or PDD's velocity over one block of a fixed schedule, from the
+ * output's head of that block. MeanFlow and PDD were distilled with the guidance and take none.
+ */
+enum class Flow { Rf, MeanFlow, Pdd };
+
+/** The flow of the file `m`, by irodori-tts.flow. */
+Flow flow_of(const ModelFile & m);
+
+/** A sampler step as the DiT takes it: its time, its interval for MeanFlow, and for PDD the head its velocity comes from. */
+struct Step {
+    float t = 0;
+    float delta = 0;
+    int head = 0;
+};
+
+/**
  * The text-to-latent DiT of Irodori-TTS: blocks of joint attention over the latent and the conditions,
  * each modulated by the step's time through a low-rank AdaLN. A MeanFlow model also takes the step's
- * interval.
+ * interval; a PDD model's output holds a head for each of its steps.
  */
 class Dit {
 public:
     /** The DiT of `m` on `backend`, attending as `attention` says or, without it, as attention_on() chooses. */
     Dit(const ModelFile & m, ggml_backend_t backend, std::optional<Attention> attention = std::nullopt);
 
-    bool meanflow() const { return meanflow_; }
+    Flow flow() const { return flow_; }
+    bool meanflow() const { return flow_ == Flow::MeanFlow; }
+    /** Whether a request's guidance runs, which only RF's sampler takes. */
+    bool guided() const { return flow_ == Flow::Rf; }
     Attention attention() const { return attention_; }
     int latent_dim() const { return latent_dim_; }
 
     /**
-     * The velocity [latent_dim, frames, branches] of the latent x (row-major [frames, latent_dim]) at time t, with
-     * `delta` the step's interval for a MeanFlow model, for each of `branches`, which form the batch, with the speaker's
-     * keys and values scaled by `scale` in the branches it reaches. `blocks`, when given, receives each block's output
-     * and `cond` the timestep condition.
+     * The velocity [latent_dim, frames, branches] of the latent x (row-major [frames, latent_dim]) at the step `step`,
+     * for each of `branches`, which form the batch, with the speaker's keys and values scaled by `scale` in the branches
+     * it reaches. `blocks`, when given, receives each block's output and `cond` the timestep condition.
      */
-    ggml_tensor * build(Graph & g, const std::vector<float> & x, int frames, float t, float delta, const Conditions & c,
+    ggml_tensor * build(Graph & g, const std::vector<float> & x, int frames, const Step & step, const Conditions & c,
                         const std::vector<Branch> & branches, const SpeakerScale & scale = {}, std::vector<ggml_tensor *> * blocks = nullptr,
                         ggml_tensor ** cond = nullptr) const;
 
 private:
     const ModelFile & m_;
-    bool meanflow_;
+    Flow flow_;
     int dim_, heads_, layers_, latent_dim_, timestep_dim_;
     float eps_, theta_;
     Attention attention_;

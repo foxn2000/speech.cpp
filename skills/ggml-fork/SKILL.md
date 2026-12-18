@@ -5,11 +5,10 @@ description: Add a fix or a speed-up to the ggml fork speech.cpp builds (the bra
 
 # Changing the ggml fork
 
-speech.cpp builds ggml from a submodule pinned by commit on the branch `speech.cpp` of github.com/nyosegawa/ggml: an
-upstream release tag, one commit of `test-backend-ops` cases, then one commit for each fix and one for each speed-up,
-and nothing else. A defect of ggml is fixed there with cases that show it, rather than avoided in speech.cpp. The
-decision record about the fork in `docs/adr/` lists each commit with what shows it and when it is dropped; read it
-first.
+speech.cpp builds ggml from a submodule pinned by commit on the branch `speech.cpp` of github.com/nyosegawa/ggml.
+AGENTS.md's [ggml fork](../../AGENTS.md#the-ggml-fork) says what the branch holds and in what order, and nothing else
+goes on it. The fork's table of commits, with what shows each commit and when it is dropped, is in the record of the
+fork in `docs/adr/`; read it first.
 
 ## 1. The branch
 
@@ -48,7 +47,7 @@ does not go in. The commit message gives the medians with the model, the type, t
 - Push the topic branch to the fork (`git -C ggml push origin <topic>`) before the speech.cpp branch: CI fetches the
   submodule's commit from the fork, and fails on a commit it cannot reach.
 - The speech.cpp pull request moves the submodule (`git add ggml`) and, in the same commit, adds the commit's row to the
-  decision record's table (what shows it, when it is dropped) with the measured facts its context needs. It runs the
+  fork's table of commits (what shows it, when it is dropped) with the measured facts its context needs. It runs the
   stage checks of every model whose graphs use the operation, on the CPU, Metal and Vulkan.
 - After the pull request merges, fast-forward the fork's branch to the commit main pins and delete the topic branch:
   `git -C ggml push origin <commit>:refs/heads/speech.cpp`, then `git -C ggml push origin --delete <topic>`. A push
@@ -56,7 +55,7 @@ does not go in. The commit message gives the medians with the model, the type, t
 
 ## 5. A new upstream tag
 
-Moving to a newer tag rebuilds the branch in the decision record's order:
+Moving to a newer tag rebuilds the branch in the order AGENTS.md gives:
 
 1. The tag, then one commit with the cases of every fix, run on the tag on the devices the table names. A fix is
    dropped, with its row, only when the tag meets the whole of its row's "dropped when", which can ask for more than
@@ -70,7 +69,7 @@ Moving to a newer tag rebuilds the branch in the decision record's order:
    `speech.cpp` to the new history with `--force-with-lease`. This is the one push to the branch that is not a
    fast-forward.
 
-## A subagent's part
+## 6. A subagent's part
 
 A subagent commits in its worktree's submodule and never pushes either repository; the coordinator pushes the fork's
 branch and then speech.cpp's.

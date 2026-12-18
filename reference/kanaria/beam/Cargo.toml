@@ -1,0 +1,13 @@
+[package]
+name = "kanaria-beam"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+# Parakeet's Parapper at a pinned commit: its modified beam search for stateless RNN-T, which Parapper's Accurate mode
+# runs for Kanaria, without its ONNX Runtime backends.
+parapper-models = { git = "https://github.com/Parakeet-Inc/Parapper-ASR", rev = "88f91f47b455d60bb4bba8e6362e25aaa4324c65", default-features = false }
+# The release of the ort crate parapper-models pins, loading ONNX Runtime from the library given on the command line.
+ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"] }

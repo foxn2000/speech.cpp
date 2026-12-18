@@ -1,10 +1,12 @@
 #include "expert-placement.h"
 
 #include <cstdlib>
+#include <set>
 
 #include "backend.h"
 #include "error.h"
 #include "log.h"
+#include "storage.h"
 
 namespace {
 
@@ -49,14 +51,35 @@ int expert_layers_on_device(const ModelFile & m, int layers, uint64_t working, u
     return layers;
 }
 
+void refuse_experts_device_cannot_compute(const ModelFile & m, ggml_backend_t backend, const std::function<bool(const std::string & name)> & held) {
+    std::set<ggml_type> computed;
+    for (int64_t i = 0; i < m.tensor_count(); i++) {
+        const std::string name = m.tensor_name(i);
+        if (!is_routed_experts(name) || !held(name) || computed.count(m.stored_type(name))) continue;
+        // The experts, the selected ones, the input and the product of one probe.
+        ggml_init_params params = {ggml_tensor_overhead() * 4, nullptr, true};
+        const std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+        if (!ctx) throw Error(Fault::OutOfMemory, "cannot create a ggml context");
+        ggml_tensor * w = ggml_new_tensor_3d(ctx.get(), m.stored_type(name), m.width(name, 0), m.width(name, 1), m.width(name, 2));
+        ggml_tensor * in = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, w->ne[0], 1, 1);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 1);
+        if (!ggml_backend_supports_op(backend, ggml_mul_mat_id(ctx.get(), w, in, ids))) {
+            throw Error(Fault::Device, std::string(ggml_backend_name(backend)) + " does not compute experts of " + tensor_type_text(w->type) +
+                                           ", which the model holds; load it on another device, such as the CPU");
+        }
+        computed.insert(w->type);
+    }
+}
+
 ExpertPlacement::ExpertPlacement(const ModelFile & m, int layers, uint64_t working, ggml_backend_t backend, int threads, const std::string & model,
                                  const std::function<bool(const std::string & name)> & loads)
-    : layers_(layers), held_(layers), cpu_(nullptr, ggml_backend_free), pool_(nullptr, ggml_threadpool_free) {
+    : layers_(layers), held_(layers), cpu_(nullptr, ggml_backend_free) {
     ggml_backend_dev_t device = ggml_backend_get_device(backend);
     if (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU) return;
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(device, &free, &total);
     held_ = expert_layers_on_device(m, layers, working, free, ggml_backend_name(backend), model, loads);
+    refuse_experts_device_cannot_compute(m, backend, [&](const std::string & name) { return loads(name) && layer_of(name) < held_; });
     if (held_ == layers) return;
     // The layers that have experts, of which the GPU holds those before held_; a model's other layers have none.
     for (int l = 0; l < layers; l++) {
@@ -71,10 +94,7 @@ ExpertPlacement::ExpertPlacement(const ModelFile & m, int layers, uint64_t worki
     // A pool that waits between graphs, since the CPU computes a graph of each layer for every row: ggml's threads
     // started for each graph made a row of Drama 3 take 95 ms where the pool takes 58, on an RTX 2080 with an i9-9900K
     // and 8 threads (2026-10-15).
-    ggml_threadpool_params params = ggml_threadpool_params_default(threads);
-    pool_.reset(ggml_threadpool_new(&params));
-    if (!pool_) throw Error(Fault::OutOfMemory, "cannot start the CPU's threads for the experts");
-    ggml_backend_cpu_set_threadpool(cpu_.get(), pool_.get());
+    pool_ = CpuThreadpool(cpu_.get(), threads, "the experts");
 }
 
 ggml_backend_t ExpertPlacement::place(const std::string & name, ggml_backend_t backend) const {

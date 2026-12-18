@@ -1,6 +1,7 @@
 #include "codec.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
@@ -121,20 +122,20 @@ struct Convolutions {
  * output frame from its input frame and the one before and the second half from it and the one after, turns r samples
  * beyond its output's into ceil((r + s / 2) / s) beyond its input's.
  */
-int decoder_reach(const ModelFile & m, const std::vector<int32_t> & rates) {
+int decoder_reach(const ModelFile & m, const std::string & prefix, const std::vector<int32_t> & rates) {
     int64_t reach = 0;
     auto conv = [&](const std::string & name, int64_t dilation) { reach += (m.width(name + ".weight", 2) - 1) * dilation / 2; };
-    conv("codec.dec.conv_out", 1);
+    conv(prefix + "conv_out", 1);
     for (size_t i = rates.size(); i-- > 0;) {
-        const std::string b = "codec.dec.blk." + std::to_string(i);
+        const std::string b = prefix + "blk." + std::to_string(i);
         for (int j = 0, dilation = 1; j < kCodecResidualUnits; j++, dilation *= 3) {
             conv(b + ".res." + std::to_string(j) + ".conv1", dilation);
             conv(b + ".res." + std::to_string(j) + ".conv2", 1);
         }
         reach = (reach + rates[i] / 2 + rates[i] - 1) / rates[i];
     }
-    conv("codec.dec.conv_in", 1);
-    conv("codec.dec.in_proj", 1);
+    conv(prefix + "conv_in", 1);
+    conv(prefix + "in_proj", 1);
     return (int) reach;
 }
 
@@ -149,6 +150,15 @@ constexpr int64_t kDecoderLeastFrames = 17;
 
 }  // namespace
 
+bool valid_decoder_name(const std::string & name) {
+    if (name.empty() || name.size() > 16 || name == kOwnDecoder) return false;
+    return std::all_of(name.begin(), name.end(), [](char c) { return std::isalnum((unsigned char) c) || c == '-'; });
+}
+
+std::string decoder_prefix(const std::string & name) {
+    return name == kOwnDecoder || name.empty() ? "codec.dec." : "codec.distilled." + name + ".";
+}
+
 Codec::Codec(const ModelFile & m, ggml_backend_t backend) : backend_(backend), m_(m) {
     sample_rate_ = (int) m.u32("speech.sample_rate");
     hop_ = (int) m.u32("irodori-tts.codec.hop_length");
@@ -156,7 +166,9 @@ Codec::Codec(const ModelFile & m, ggml_backend_t backend) : backend_(backend), m
     encoder_rates_ = m.i32_array("irodori-tts.codec.encoder_rates");
     decoder_rates_ = m.i32_array("irodori-tts.codec.decoder_rates");
     sha256_ = m.str("irodori-tts.codec.sha256");
-    decoder_margin_ = decoder_reach(m, decoder_rates_);
+    decoders_ = {kOwnDecoder};
+    for (const std::string & name : m.str_array("irodori-tts.codec.distilled_decoders")) decoders_.push_back(name);
+    for (const std::string & name : decoders_) decoder_margins_.push_back(decoder_reach(m, decoder_prefix(name), decoder_rates_));
     allocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
 }
 
@@ -202,21 +214,28 @@ std::vector<float> Codec::encode(const std::vector<float> & audio, int window) {
     return latent;
 }
 
-ggml_tensor * Codec::build_decoder(Graph & g, const std::vector<float> & latent, std::vector<ggml_tensor *> * stages) const {
+int Codec::decoder_index(const std::string & name) const {
+    const auto it = std::find(decoders_.begin(), decoders_.end(), name);
+    if (it == decoders_.end()) throw std::logic_error("the file holds no decoder " + name);
+    return (int) (it - decoders_.begin());
+}
+
+ggml_tensor * Codec::build_decoder(Graph & g, const std::vector<float> & latent, std::vector<ggml_tensor *> * stages, int decoder) const {
     Convolutions l{g, m_};
+    const std::string p = decoder_prefix(decoders_.at((size_t) decoder));
     const int64_t frames = (int64_t) latent.size() / latent_dim_;
     if (frames < 2) throw std::runtime_error("the decoder takes at least two frames at once");
-    ggml_tensor * x = l.conv(g.input(latent, latent_dim_, frames), "codec.dec.in_proj");
+    ggml_tensor * x = l.conv(g.input(latent, latent_dim_, frames), p + "in_proj");
     if (stages) stages->push_back(x);
-    x = l.conv(x, "codec.dec.conv_in");
+    x = l.conv(x, p + "conv_in");
     if (stages) stages->push_back(x);
     for (size_t i = 0; i < decoder_rates_.size(); i++) {
-        const std::string b = "codec.dec.blk." + std::to_string(i);
+        const std::string b = p + "blk." + std::to_string(i);
         x = l.up(l.snake(x, b + ".snake"), b + ".up", decoder_rates_[i]);
         for (int j = 0, dilation = 1; j < kCodecResidualUnits; j++, dilation *= 3) x = l.residual(x, b + ".res." + std::to_string(j), dilation);
         if (stages) stages->push_back(x);
     }
-    return ggml_tanh(g.ctx(), l.conv(l.snake(x, "codec.dec.out_snake"), "codec.dec.conv_out"));
+    return ggml_tanh(g.ctx(), l.conv(l.snake(x, p + "out_snake"), p + "conv_out"));
 }
 
 int next_window(const WindowRule & rule, const DecodeProgress & p) {
@@ -230,7 +249,8 @@ int next_window(const WindowRule & rule, const DecodeProgress & p) {
     return floor_takes < rule.floor * rule.frame_seconds ? rule.floor : most;
 }
 
-void Codec::decode(const std::vector<float> & latent, int64_t samples, const WindowChoice & choose, const AudioSink & sink) {
+void Codec::decode(const std::vector<float> & latent, int64_t samples, const WindowChoice & choose, const AudioSink & sink, int decoder) {
+    const int margin = decoder_margin(decoder);
     using Clock = std::chrono::steady_clock;
     const int64_t frames = (int64_t) latent.size() / latent_dim_;
     const int64_t needed = std::min(frames, (samples + hop_ - 1) / hop_);
@@ -248,14 +268,14 @@ void Codec::decode(const std::vector<float> & latent, int64_t samples, const Win
         const int64_t b = a + window;
         // The margin, then frames past it up to the fewest a window decodes, after the window or, where the latent
         // ends, before it.
-        int64_t from = std::max<int64_t>(0, a - decoder_margin_), to = std::min(frames, b + decoder_margin_);
+        int64_t from = std::max<int64_t>(0, a - margin), to = std::min(frames, b + margin);
         if (to - from < kDecoderLeastFrames) {
             to = std::min(frames, from + kDecoderLeastFrames);
             from = std::max<int64_t>(0, to - kDecoderLeastFrames);
         }
         const Clock::time_point start = Clock::now();
         Graph g;
-        ggml_tensor * out = build_decoder(g, std::vector<float>(latent.begin() + from * latent_dim_, latent.begin() + to * latent_dim_));
+        ggml_tensor * out = build_decoder(g, std::vector<float>(latent.begin() + from * latent_dim_, latent.begin() + to * latent_dim_), nullptr, decoder);
         g.output(out);
         g.compute(backend_, allocr_);
         const std::vector<float> audio = Graph::read(out);

@@ -6,7 +6,10 @@ threads and the voices of --add-voice), info and count_tokens, also answered whi
 reported and repeats it too; cancels while a request waits, while it runs, of an unknown id, and after an end, whose id
 a later request then reuses; a second request under an id in flight; each error with its code and option (members the
 message does not have, values of the wrong type, out of range or not taken, a missing text, lines that are not JSON
-objects or have no id or type, the other task's messages); chunks to a synthesis model; add_voice, and a recording
+objects or have no id or type, the other task's messages); for a model that continues audio, chunks of it before a
+synthesize with its text, repeated by their seed, a paragraph past one request spoken in one synthesize, their
+missing rate and text refused, and chunks still collecting when stdin closes answered with an error that names the
+synthesize, and for any other, chunks refused; add_voice, and a recording
 refused by a model that takes voice files alone; for
 Irodori-TTS a fixed length, the progress of a long sampler, a paragraph past what one request speaks spoken in one
 synthesize, whose reported seed repeats it, and a run with no place to cut refused, naming it, for Drama 3 max_seconds,
@@ -180,24 +183,34 @@ if irodori:
     pcm, end = speak("s", text="三つ目です。", seconds=1)
     assert end["samples"] <= rate, short(end)
     print(f"s: a length of 1 s gave {end['samples'] / rate:.3f} s")
-    # A sampler of many steps passes no audio for seconds, and the worker reports its progress at most once a second.
-    w.request({"type": "synthesize", "id": "p", "text": "あ。", "voice": voice, "steps": 160})
-    messages = w.until("p")
-    progress = [m for m in messages if m["type"] == "progress"]
-    assert messages[-1]["type"] == "end" and progress, [short(m) for m in messages if m["type"] != "chunk"]
-    done = [m["done"] for m in progress]
-    gaps = [b["_at"] - a["_at"] for a, b in zip(progress, progress[1:])]
-    assert done == sorted(done) and 0 <= done[0] and done[-1] <= 1 and all(g > 0.9 for g in gaps), (done, gaps)
-    print(f"p: 160 steps, {len(progress)} progress messages ({', '.join(f'{d:.2f}' for d in done)}) at least a second apart")
-    # The official runtime's settings that the file declares, each taken once and refused where it has no effect.
     takes = {o["name"] for o in info["options"]}
+    if "steps" in takes:
+        # A sampler of many steps passes no audio for seconds, and the worker reports its progress at most once a second.
+        w.request({"type": "synthesize", "id": "p", "text": "あ。", "voice": voice, "steps": 160})
+        messages = w.until("p")
+        progress = [m for m in messages if m["type"] == "progress"]
+        assert messages[-1]["type"] == "end" and progress, [short(m) for m in messages if m["type"] != "chunk"]
+        done = [m["done"] for m in progress]
+        gaps = [b["_at"] - a["_at"] for a, b in zip(progress, progress[1:])]
+        assert done == sorted(done) and 0 <= done[0] and done[-1] <= 1 and all(g > 0.9 for g in gaps), (done, gaps)
+        print(f"p: 160 steps, {len(progress)} progress messages ({', '.join(f'{d:.2f}' for d in done)}) at least a second apart")
+    else:
+        # A PDD file has a head of its output for each of its own steps.
+        expect_error({"type": "synthesize", "id": "e18", "text": "あ。", "voice": voice, "steps": 4}, "unsupported", "steps")
+    # The official runtime's settings that the file declares, each taken once and refused where it has no effect.
     speak("k", text="はい。", keep_tail=True, seconds=2)
     expect_error({"type": "synthesize", "id": "e15", "text": "あ。", "voice": voice, "keep_tail": True, "tail_window_size": 5},
                  "invalid_argument", "tail_window_size")
     if "cfg_scale_text" in takes:
-        speak("g", text="はい。", steps=4, cfg_guidance_mode="joint", cfg_scale_text=4, cfg_scale_speaker=4, speaker_kv_scale=1.5)
-        expect_error({"type": "synthesize", "id": "e16", "text": "あ。", "voice": voice, "cfg_guidance_mode": "joint", "cfg_scale_text": 3,
-                      "cfg_scale_speaker": 5}, "invalid_argument", "cfg_guidance_mode")
+        modes = next(o["choices"] for o in info["options"] if o["name"] == "cfg_guidance_mode")
+        if "joint" in modes:
+            speak("g", text="はい。", steps=4, cfg_guidance_mode="joint", cfg_scale_text=4, cfg_scale_speaker=4, speaker_kv_scale=1.5)
+            expect_error({"type": "synthesize", "id": "e16", "text": "あ。", "voice": voice, "cfg_guidance_mode": "joint", "cfg_scale_text": 3,
+                          "cfg_scale_speaker": 5}, "invalid_argument", "cfg_guidance_mode")
+        else:
+            speak("g", text="はい。", steps=4, cfg_guidance_mode="alternating", cfg_scale_text=4, cfg_scale_speaker=4, speaker_kv_scale=1.5)
+            expect_error({"type": "synthesize", "id": "e16", "text": "あ。", "voice": voice, "cfg_guidance_mode": "joint"}, "out_of_range",
+                         "cfg_guidance_mode")
         # The largest scale the range takes, whose guidance overflows the float32, gives speech that is not finite, refused
         # naming no option.
         largest = next(o["maximum"] for o in info["options"] if o["name"] == "cfg_scale_text")
@@ -209,6 +222,16 @@ if irodori:
     if "instructions" in takes:
         expect_error({"type": "synthesize", "id": "e17", "text": "あ。", "voice": voice, "instructions": "声、" * 600}, "out_of_range",
                      "instructions")
+    if "codec_decoder" in takes:
+        # Each distilled decoder speaks the seed's latent as long as the codec's own decoder, and a name the file does not
+        # hold is refused.
+        decoded = speak("d0", text="はい。", seed=3)[0]
+        for name in next(o["choices"] for o in info["options"] if o["name"] == "codec_decoder")[1:]:
+            other = speak("d-" + name, text="はい。", seed=3, codec_decoder=name)[0]
+            assert len(other) == len(decoded) and other != decoded, name
+        expect_error({"type": "synthesize", "id": "e23", "text": "あ。", "voice": voice, "codec_decoder": "w1536-48k"}, "out_of_range",
+                     "codec_decoder")
+        print("d: each distilled decoder spoke as long as the codec's own decoder, and one the file does not hold was refused")
     print("k, g and none: the runtime's settings the file declares were taken, and settings without effect and a caption past the "
           "file's longest refused")
 elif drama3:
@@ -252,14 +275,44 @@ else:
     expect_error({"type": "synthesize", "id": "e18", "text": "あ。", "voice": voice, "instructions": "怒った口調で"}, "unsupported",
                  "instructions")
 
-# The other task's messages: a chunk opens a recognition request answered unsupported, whose later lines are dropped.
-w.request({"type": "chunk", "id": "r", "seq": 0, "pcm": ""})
-w.terminal("r", "error", "unsupported", "type")
-w.send({"type": "chunk", "id": "r", "seq": 1, "pcm": ""})
-w.send({"type": "transcribe", "id": "r", "sample_rate": 16000})
+if "original_text" in {o["name"] for o in info["options"]}:
+    # A model that continues audio takes it as chunks before the synthesize, which gives their rate and text. The same
+    # seed then speaks the same continuation, which differs from the speech without the audio before it.
+    def chunks(id, pcm, size=32000):
+        for seq, at in enumerate(range(0, len(pcm), size)):
+            w.send({"type": "chunk", "id": id, "seq": seq, "pcm": base64.b64encode(pcm[at:at + size]).decode()})
+
+    then = "明後日は雨の予報です。"
+    chunks("o", pcm_a)
+    pcm_o, end_o = speak("o", text=then, seed=4, original_text=TEXT, sample_rate=rate)
+    chunks("o2", pcm_a)
+    assert speak("o2", text=then, seed=4, original_text=TEXT, sample_rate=rate)[0] == pcm_o, "the same continuation gave other audio"
+    assert speak("o3", text=then, seed=4)[0] != pcm_o, "the audio before the speech changed nothing"
+    print(f"o: {end_o['samples'] / rate:.2f} s continuing {len(pcm_a) // 2 / rate:.2f} s of chunks, repeated by its seed, other than "
+          "the speech without them")
+    chunks("e20", pcm_a)
+    expect_error({"type": "synthesize", "id": "e20", "text": then, "voice": voice, "original_text": TEXT}, "invalid_argument", "sample_rate")
+    chunks("e21", pcm_a)
+    expect_error({"type": "synthesize", "id": "e21", "text": then, "voice": voice, "sample_rate": rate}, "invalid_argument", "original_text")
+    expect_error({"type": "synthesize", "id": "e22", "text": then, "voice": voice, "original_text": TEXT}, "invalid_argument", "audio")
+    # A paragraph longer than one request speaks is spoken in one synthesize, each piece continuing the last.
+    t0 = time.perf_counter()
+    paragraph = "".join(PARAGRAPH)
+    pcm_p, end_p = speak("paragraph", text=paragraph, seed=6)
+    assert end_p["stop"] == "complete" and speak("paragraph2", text=paragraph, seed=6)[0] == pcm_p, short(end_p)
+    print(f"paragraph: {len(PARAGRAPH)} sentences, {len(pcm_p) // 2 / rate:.2f} s of audio in {time.perf_counter() - t0:.2f} s for two "
+          "runs, the seed repeating it byte for byte")
+else:
+    # Any other synthesis model takes no chunk: the chunk opens a request answered unsupported, whose later lines are
+    # dropped.
+    w.request({"type": "chunk", "id": "r", "seq": 0, "pcm": ""})
+    w.terminal("r", "error", "unsupported", "type")
+    w.send({"type": "chunk", "id": "r", "seq": 1, "pcm": ""})
+    w.send({"type": "synthesize", "id": "r", "text": "あ。", "voice": voice})
+    print("chunk: unsupported once, the request's later lines dropped")
 w.request({"type": "transcribe", "id": "r3", "sample_rate": 16000})
 w.terminal("r3", "error", "unsupported", "type")
-print("chunk and transcribe: unsupported once, the request's later lines dropped")
+print("transcribe: unsupported")
 
 # Lines that name no request are answered without an id.
 for line in ["this is not JSON", '["id", "h"]', '{"type": "synthesize", "text": "あ。"}', '{"type": "synthesize", "id": 5}',
@@ -291,10 +344,19 @@ if info["voice_files"]:
 else:
     expect_error({"type": "add_voice", "id": "v", "name": "x", "path": "x.wav"}, "unsupported", None)
 
-# Requests queued when stdin closes are answered before the worker exits with 0.
+# Requests queued when stdin closes are answered before the worker exits with 0, and one still collecting the audio it
+# continues gets an error that names the synthesize it lacks.
 w.request({"type": "synthesize", "id": "last", "text": "おしまい。", "voice": voice})
+continues = "original_text" in {o["name"] for o in info["options"]}
+if continues:
+    w.request({"type": "chunk", "id": "open", "seq": 0, "pcm": base64.b64encode(pcm_a[:3200]).decode()})
 rest = w.close()
-assert rest[-1]["type"] == "end" and rest[-1]["id"] == "last", short(rest[-1])
+last = [m for m in rest if m.get("id") == "last"][-1]
+assert last["type"] == "end", short(last)
+if continues:
+    open_ = [m for m in rest if m.get("id") == "open"]
+    assert len(open_) == 1 and open_[0]["type"] == "error" and "synthesize" in open_[0]["error"]["message"], [short(m) for m in open_]
+    print(f"stdin closed: the request collecting chunks got its error: {open_[0]['error']['message']}")
 
 # A request option given to the worker as a flag is the default of every request that does not set it, and one the model
 # does not take, or a value out of its range, ends the worker with fatal before ready.

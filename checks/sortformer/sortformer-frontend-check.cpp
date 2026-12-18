@@ -11,7 +11,6 @@
 #include "args.h"
 #include "backend.h"
 #include "compare.h"
-#include "ggml-cpu.h"
 #include "nemo-frontend.h"
 #include "npy.h"
 #include "reference-dumps.h"
@@ -63,7 +62,7 @@ int main(int argc, char ** argv) {
     try {
         start_ggml();
         // The frontend runs on the host; the backend only holds its window and filterbank.
-        ggml_backend_t backend = ggml_backend_cpu_init();
+        ggml_backend_t backend = init_backend("cpu");
         bool ok = true;
         {
             const ModelFile model(args[1], backend, sortformer::layout);

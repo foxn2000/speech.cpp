@@ -40,6 +40,12 @@ struct WeightType {
  */
 const std::vector<WeightType> & weight_types();
 
+/**
+ * The weight types of the files a converter writes and speech quantize does not: IQ2_S and NVFP4, whose weights come
+ * from a model's quantization-aware training, which no quantization of float32 weights gives again.
+ */
+const std::vector<WeightType> & converted_weight_types();
+
 /** A ggml type as the model information writes it: F32, F16, Q8_0, Q4_K. */
 std::string tensor_type_text(ggml_type type);
 

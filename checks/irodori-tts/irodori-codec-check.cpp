@@ -7,7 +7,9 @@
 // several references, the latent of each file joined in order, as a voice file of them holds it.
 // Decoder: each stage on the dump's latent, decoding in windows of several patterns against at once, bit for bit, and,
 // when the device is not the CPU, the same decoding on the CPU: how far below the voice the device's error lies, and
-// how loud the quietest parts are on each, where a device that mishandles the decoder shows its error first.
+// how loud the quietest parts are on each, where a device that mishandles the decoder shows its error first. The same
+// for each distilled decoder the file holds, against reference/irodori-tts-v5/dump_decoders.py's decoder-<name>/ in the
+// dump, where it is there.
 //
 // usage: irodori-codec-check <model.gguf> <dump dir> <reference.wav>... [gpu|cpu|device name]
 
@@ -25,7 +27,6 @@
 #include "backend.h"
 #include "compare.h"
 #include "irodori-dumps.h"
-#include "ggml-cpu.h"
 #include "irodori-tts/codec.h"
 #include "irodori-tts/layout.h"
 #include "irodori-tts/loudness.h"
@@ -137,13 +138,13 @@ bool check_references(Codec & codec, const ReferenceRules & rules, const std::st
     return latent.size() == ref_latent.f32.size() && d.snr_db > 36;
 }
 
-/** The decoder's output for the whole latent at once. */
-std::vector<float> decode_whole(Codec & codec, ggml_backend_t backend, const std::vector<float> & latent,
+/** The output of the decoder `decoder` for the whole latent at once. */
+std::vector<float> decode_whole(Codec & codec, ggml_backend_t backend, const std::vector<float> & latent, int decoder,
                                 std::vector<std::vector<float>> * stages = nullptr) {
     ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     Graph g;
     std::vector<ggml_tensor *> outputs;
-    ggml_tensor * out = codec.build_decoder(g, latent, stages ? &outputs : nullptr);
+    ggml_tensor * out = codec.build_decoder(g, latent, stages ? &outputs : nullptr, decoder);
     g.output(out);
     for (ggml_tensor * t : outputs) g.output(t);
     g.compute(backend, allocr);
@@ -154,26 +155,37 @@ std::vector<float> decode_whole(Codec & codec, ggml_backend_t backend, const std
     return audio;
 }
 
-bool check_decoder(Codec & codec, ggml_backend_t backend, const std::string & model_path, const std::string & dir) {
-    const Npy xs = read_npy(dir + "/dit_x.npy");
-    const int frames = meta_int(dir, "latent_frames");
-    const size_t n = (size_t) frames * codec.latent_dim();
-    const std::vector<float> latent(xs.f32.end() - (ptrdiff_t) (xs.shape[1] * xs.shape[2]),
-                                    xs.f32.end() - (ptrdiff_t) (xs.shape[1] * xs.shape[2]) + (ptrdiff_t) n);
-    const Npy official = read_npy(dir + "/wav.npy");
+/**
+ * Checks the decoder `decoder` on the latent the dump in `dir` decodes against the official stages and audio in
+ * `official`: the dump itself for the codec's own, its decoder-<name>/ for a distilled one.
+ */
+bool check_decoder(Codec & codec, ggml_backend_t backend, const std::string & model_path, const std::string & dir, int decoder,
+                   const std::string & official_dir) {
+    if (decoder > 0) std::printf("decoder %s\n", codec.decoders()[(size_t) decoder].c_str());
+    // v5's dumps save what the codec decodes, a continuation's last second of history before the new frames; v4's
+    // decode the last step's latent alone.
+    std::vector<float> latent;
+    if (std::filesystem::exists(std::filesystem::u8path(dir + "/decode_latent.npy"))) {
+        latent = read_npy(dir + "/decode_latent.npy").f32;
+    } else {
+        const Npy xs = read_npy(dir + "/dit_x.npy");
+        const size_t n = (size_t) meta_int(dir, "latent_frames") * codec.latent_dim();
+        latent.assign(xs.f32.end() - (ptrdiff_t) (xs.shape[1] * xs.shape[2]), xs.f32.end() - (ptrdiff_t) (xs.shape[1] * xs.shape[2]) + (ptrdiff_t) n);
+    }
+    const Npy official = read_npy(official_dir + "/wav.npy");
     bool ok = true;
 
     std::vector<std::vector<float>> stages;
     auto t0 = std::chrono::steady_clock::now();
-    const std::vector<float> whole = decode_whole(codec, backend, latent, &stages);
+    const std::vector<float> whole = decode_whole(codec, backend, latent, decoder, &stages);
     const double whole_s = seconds_since(t0);
     const char * names[] = {"codec_in", "codec_conv_in", "codec_block0", "codec_block1", "codec_block2", "codec_block3"};
     for (size_t i = 0; i < stages.size(); i++) {
-        print_diff(std::string("decoder ") + names[i], compare(stages[i], transpose(read_npy(dir + "/" + names[i] + ".npy"))));
+        print_diff(std::string("decoder ") + names[i], compare(stages[i], transpose(read_npy(official_dir + "/" + names[i] + ".npy"))));
     }
     const Diff dw = compare(whole, official.f32);
     print_diff("decoded audio against the official", dw);
-    // Measured on an Apple M5: 119 dB on the CPU in F32 and 47 dB on Metal.
+    // Measured on an Apple M5: 119 dB on the CPU in F32 and 47 dB on Metal; DeNA's distilled decoders lie as close.
     ok = ok && whole.size() == official.f32.size() && dw.snr_db > 30;
 
     // The windows of 0.7.1 and windows of other sizes, which a decoder that measures its speed may choose: each must give
@@ -198,7 +210,8 @@ bool check_decoder(Codec & codec, ggml_backend_t backend, const std::string & mo
                 if (first_s < 0) first_s = seconds_since(t0);
                 windowed.insert(windowed.end(), s, s + count);
                 return true;
-            });
+            },
+            decoder);
         const bool same = windowed.size() == whole.size() && std::memcmp(windowed.data(), whole.data(), whole.size() * sizeof(float)) == 0;
         std::printf("decoder in windows of %s against at once: %s; %.2f s of audio, the first window in %.3f s, all in %.3f s, at once %.3f s\n",
                     name.c_str(), same ? "the same samples" : "OTHER SAMPLES", audio_s, first_s, seconds_since(t0), whole_s);
@@ -206,10 +219,10 @@ bool check_decoder(Codec & codec, ggml_backend_t backend, const std::string & mo
     }
 
     if (std::string(ggml_backend_name(backend)) != "CPU") {
-        ggml_backend_t cpu = ggml_backend_cpu_init();
+        ggml_backend_t cpu = init_backend("cpu");
         const ModelFile cpu_model(model_path, cpu, model_layout);
         Codec cpu_codec(cpu_model, cpu);
-        const std::vector<float> reference = decode_whole(cpu_codec, cpu, latent);
+        const std::vector<float> reference = decode_whole(cpu_codec, cpu, latent, decoder);
         const Diff dc = compare(whole, reference);
         std::printf("%s against the CPU: error %.1f dB below the voice, max |diff| %.2e\n", ggml_backend_name(backend), dc.snr_db,
                     dc.max_abs);
@@ -259,7 +272,15 @@ int main(int argc, char ** argv) {
             const IrodoriDump dump(std::filesystem::u8path(args[2]));
             if (dump.has_loudness()) rules.lufs = dump.loudness();
             ok = references.size() == 1 ? check_encoder(codec, rules, args[2], references[0]) : check_references(codec, rules, args[2], references);
-            ok = check_decoder(codec, backend, args[1], args[2]) && ok;
+            ok = check_decoder(codec, backend, args[1], args[2], 0, args[2]) && ok;
+            for (int i = 1; i < (int) codec.decoders().size(); i++) {
+                const std::string official = args[2] + "/decoder-" + codec.decoders()[(size_t) i];
+                if (!std::filesystem::exists(std::filesystem::u8path(official + "/wav.npy"))) {
+                    std::printf("decoder %s: skipped, the dump has no %s\n", codec.decoders()[(size_t) i].c_str(), official.c_str());
+                    continue;
+                }
+                ok = check_decoder(codec, backend, args[1], args[2], i, official) && ok;
+            }
         }
         ggml_backend_free(backend);
         return ok ? 0 : 1;

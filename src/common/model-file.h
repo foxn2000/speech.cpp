@@ -88,6 +88,7 @@ public:
     /** Whether the file has `key`, for a key that a file has only where its model has a value for it. */
     bool has(const std::string & key) const;
     uint32_t u32(const std::string & key) const;
+    int32_t i32(const std::string & key) const;
     /**
      * A u32 key that sizes the model, such as a width or a number of heads: 0 throws, and so does a value past the
      * range of int, in which the families hold sizes.
@@ -108,6 +109,8 @@ public:
     ggml_type stored_type(const std::string & name) const;
     /** The number of tensors the file holds. */
     int64_t tensor_count() const;
+    /** The name of the tensor at `index`, from 0 to tensor_count(), in the file's order. */
+    std::string tensor_name(int64_t index) const;
     float f32(const std::string & key) const;
     double f64(const std::string & key) const;
     bool boolean(const std::string & key) const;
@@ -126,8 +129,10 @@ public:
      */
     void upgrade_u32(const std::string & key, uint32_t value);
     void upgrade_f32(const std::string & key, float value);
+    void upgrade_f64(const std::string & key, double value);
     void upgrade_bool(const std::string & key, bool value);
     void upgrade_str(const std::string & key, const std::string & value);
+    void upgrade_u8_array(const std::string & key, const std::vector<uint8_t> & values);
     void upgrade_i32_array(const std::string & key, const std::vector<int32_t> & values);
     void upgrade_f32_array(const std::string & key, const std::vector<float> & values);
     void upgrade_str_array(const std::string & key, const std::vector<std::string> & values);
@@ -201,24 +206,25 @@ struct ModelIdentity {
     std::string license;
     /** general.source.repo_url, and the revision that general.source.url, `<repository>/tree/<revision>`, names. */
     std::string repository, revision;
-    /** The type general.file_type names, which holds most of the tensors' bytes: "F32", "F16", "Q8_0", "Q6_K", "Q5_K" or "Q4_K". */
+    /** The type general.file_type names, which holds most of the tensors' bytes: "F32", "F16", "Q8_0", "Q4_K", "NVFP4" and the others. */
     std::string weight_type;
 };
 
 /**
  * Reads and checks the general keys of a model file's identity: every one but general.finetune and general.version
- * is required, and none is an empty string. general.file_type must name one of weight_types() and the type that holds
+ * is required, and none is an empty string. general.file_type must name one of weight_types() or converted_weight_types() and the type that holds
  * most of the tensors' bytes, and a file with a quantized tensor must have general.quantization_version.
  */
 ModelIdentity read_identity(const ModelFile & file);
 
 
 /**
- * Reads and checks the keys every model file has: its identity (read_identity()), speech.sample_rate and speech.task,
- * which must be the family's `task`; and for a task that takes languages, synthesis and recognition,
+ * Reads and checks the keys every model file has: its identity (read_identity()), speech.task, which must be the
+ * family's `task`, and speech.sample_rate, but for a model of enhancement, which enhances audio at the rate it is given
+ * and whose family reads the rates it takes; and for a task that takes languages, synthesis, recognition and dialogue,
  * general.languages, ISO 639 codes of two or three lowercase letters sorted without repeats, and speech.language_use,
- * which must be the family's `language_use`. A model of detection or of diarization takes no language, and its file has
- * neither key, which its family gives as a `language_use` of nullptr.
+ * which must be the family's `language_use`. A model of detection, of diarization or of enhancement takes no language,
+ * and its file has neither key, which its family gives as a `language_use` of nullptr.
  */
 void check_model_keys(const ModelFile & file, const char * task, const char * language_use);
 

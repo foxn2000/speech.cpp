@@ -21,7 +21,6 @@
 #include "args.h"
 #include "backend.h"
 #include "compare.h"
-#include "ggml-cpu.h"
 #include "json-reader.h"
 #include "npy.h"
 #include "reference-dumps.h"
@@ -167,7 +166,7 @@ int main(int argc, char ** argv) {
         // probabilities from the audio within 3.6e-6 and 3.8e-6 of it. A GPU whose kernels round to half precision lies
         // further: Metal's matrix kernel, which products of more columns took, gave 62 to 113 dB and 6.2e-3. A wrong window,
         // padding, stride or gate gives a few dB.
-        const bool cpu = ggml_backend_is_cpu(backend), single = cpu || std::string(ggml_backend_name(backend)).rfind("MTL", 0) == 0;
+        const bool cpu = is_cpu_backend(backend), single = cpu || std::string(ggml_backend_name(backend)).rfind("MTL", 0) == 0;
         const double stage_db = single ? 100 : 50, probs_abs = single ? 1e-5 : 2e-2;
         bool ok = true;
         {

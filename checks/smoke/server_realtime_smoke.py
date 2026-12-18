@@ -4,15 +4,18 @@ event written in two pieces 350 ms apart, two
 commits of 24000 Hz PCM appended in pieces, each committed in order and transcribed into deltas that only add text and
 the completed of the text, the languages and the duration of the same samples sent as a WAV file of that rate, a
 cleared buffer, a commit with transcription null left untranscribed, an error event for each member and value it does
-not take with the client's event_id, a session.update that changes only the members it gives, the bound on the audio a
+not take with the client's event_id, a session.update that changes only the members it gives, OpenAI's keywords with
+speech.cpp's own keywords_alpha and keywords_guard (a commit transcribed with them as the file with the same fields and a
+value out of range refused, or their refusal by a model that does not take them), the bound on the audio a
 session holds before it is transcribed, two commits and an HTTP request run in the order they arrived, a client gone
 while its commit is transcribed, and the refusals of the upgrade: another model, another query member, another Origin
 and another Host. As someone speaks: deltas of a commit appended in real time before it is committed, and a reading
 under way stopped by the commit; with turn_detection server_vad, the dumps joined with silences and appended in pieces
-of 20 ms cut into the regions that speech vad finds on the CPU, each with its speech_started and speech_stopped at the
-region's bounds, its commit and its completed with the text of the region's samples sent as a WAV file, all of them
-joined into the text of chunking_strategy with the same values; deltas of an utterance appended in real time before its
-commit; a commit and a clear while speech is under way; minutes of silence held within the bound; server_vad's
+of 20 ms cut into the regions of the speech that speech vad finds on the CPU, padded as transcription by regions pads
+them (region_cut.py), each with its speech_started and speech_stopped at the region's bounds, its commit and its
+completed with the text of the region's samples sent as a WAV file, all of them joined into the text of chunking_strategy
+with the same values; each region committed once silence_duration_ms has followed its speech; deltas of an utterance
+appended in real time before its commit; a commit and a clear while speech is under way; minutes of silence held within the bound; server_vad's
 refusals, on a server without a detection model too; and a detection flag given to the server (--threshold) as turn
 detection's default, before OpenAI's, with a session's own member kept.
 
@@ -31,6 +34,7 @@ import sys
 import tempfile
 import time
 
+import region_cut
 from server_client import Server, expect_error
 from worker_client import joined_transcript, read_npy
 
@@ -172,6 +176,55 @@ ws.send({"type": "session.update", "session": {"type": "transcription", "audio":
 kept = ws.event()["session"]["audio"]["input"]["transcription"]
 assert kept == {"model": name, "language": None}, kept
 print("realtime: a session.update of the model alone keeps the language, and a language of null takes it away")
+
+
+def outcome(ws):
+    """The completed or failed of the commit sent last, past its committed and deltas."""
+    while True:
+        e = ws.event()
+        if e["type"].endswith((".completed", ".failed")):
+            return e
+
+
+# OpenAI's keywords, with speech.cpp's own keywords_alpha and keywords_guard: a model that takes them transcribes a commit
+# with them as the same samples sent as a file with the same fields, a session.update without them keeps them, one with a
+# value out of range is refused, and null takes each away; a model that does not take them refuses the session.update.
+# The vocabulary is one of the first dump's words/ (reference/fastconformer/dump.py --words) that changes its text, where
+# it has one.
+metas = []
+folder = os.path.join(dumps[0], "words")
+for vocabulary in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+    with open(os.path.join(folder, vocabulary, "meta.json"), encoding="utf-8") as f:
+        metas.append(json.load(f))
+v = ([m for m in metas if m["text"] != m["plain"]] or metas or [{"vocabulary": {"words": ["Haas=ハース"], "alpha": 2.0, "guard": True}}])[0]["vocabulary"]
+keywords = {"keywords": v["words"], "keywords_alpha": v["alpha"], "keywords_guard": v["guard"]}
+at = "session.audio.input.transcription."
+if any(o["name"] == "keywords" for o in info["options"]):
+    ws.send(session({"model": name, **keywords}))
+    assert ws.event()["session"]["audio"]["input"]["transcription"] == {"model": name, "language": None, **keywords}
+    appended(ws, pcms[0])
+    ws.send({"type": "input_audio_buffer.commit"})
+    done = outcome(ws)
+    fields = [("keywords[]", k) for k in v["words"]] + [("keywords_alpha", str(v["alpha"])), ("keywords_guard", json.dumps(v["guard"]))]
+    status, _, body = transcribe(fields, [("file", "x.wav", wav24(pcms[0]))])
+    filed = json.loads(body)["text"]
+    assert status == 200 and done["type"] == "conversation.item.input_audio_transcription.completed" and done["transcript"] == filed, (done, body)
+    ws.send(session({"model": name}))
+    assert ws.event()["session"]["audio"]["input"]["transcription"] == {"model": name, "language": None, **keywords}
+    ws.send(session({"model": name, "keywords_alpha": 0}, event_id="alpha"))
+    realtime_error(ws, "unsupported_value", at + "keywords_alpha", "a keywords_alpha out of its range", "alpha")
+    ws.send(session({"model": name, "keywords": None, "keywords_alpha": None, "keywords_guard": None}))
+    assert ws.event()["session"]["audio"]["input"]["transcription"] == {"model": name, "language": None}
+    appended(ws, pcms[0])
+    ws.send({"type": "input_audio_buffer.commit"})
+    plain = outcome(ws)
+    assert plain["type"].endswith(".completed") and plain["transcript"] == wants[0][0], plain
+    print(f"realtime: {len(v['words'])} keywords transcribed as the file with the same fields, "
+          f"{'another text than' if filed != wants[0][0] else 'the same text as'} without them ({filed[:30]!r}), kept by a session.update "
+          f"without them and taken away by null")
+else:
+    ws.send(session({"model": name, **keywords}, event_id="keywords"))
+    realtime_error(ws, "unsupported_parameter", at + "keywords", "keywords to a model that does not take them", "keywords")
 for event, code, param, what in (
         (session({"model": name}) | {"session": {"type": "realtime"}}, "unsupported_value", "session.type", "a conversation session"),
         (session({"model": name}, {"type": "semantic_vad"}), "unsupported_value", "session.audio.input.turn_detection.type", "semantic_vad"),
@@ -197,10 +250,16 @@ for event, code, param, what in (
         (session({"model": name, "language": "zz"}), "unsupported_value", "session.audio.input.transcription.language", "a language"),
         (session({"model": name, "languages": ["ja", "en"]}), "unsupported_value", "session.audio.input.transcription.languages",
          "two languages"),
-        (session({"model": name, "keywords": ["渋谷"]}), "unsupported_parameter", "session.audio.input.transcription.keywords", "keywords"),
         (session({"model": name, "delay": "low"}), "unsupported_parameter", "session.audio.input.transcription.delay", "delay"),
+        (session({"model": name, "keywords": "Haas"}), "invalid_type", "session.audio.input.transcription.keywords", "keywords that are no array"),
+        (session({"model": name, "keywords": ["Haas", 1]}), "invalid_type", "session.audio.input.transcription.keywords",
+         "a keyword that is no text"),
+        (session({"model": name, "keywords": ["Haas\nAIモデル"]}), "invalid_value", "session.audio.input.transcription.keywords",
+         "a keyword of two lines"),
+        (session({"model": name, "keywords_guard": "yes"}), "invalid_type", "session.audio.input.transcription.keywords_guard",
+         "a keywords_guard that is no boolean"),
         ({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {"noise_reduction": {"type": "near_field"}}}}},
-         "unsupported_parameter", "session.audio.input.noise_reduction", "noise reduction"),
+         "unsupported_value", "session.audio.input.noise_reduction", "noise reduction without an enhancement model"),
         ({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {"format": {"type": "audio/pcmu"}}}}},
          "unsupported_value", "session.audio.input.format.type", "G.711"),
         ({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}}},
@@ -280,10 +339,16 @@ appended(ws, pcms[0] * 4)
 ws.send({"type": "input_audio_buffer.commit"})
 appended(ws, pcms[1])
 ws.send({"type": "input_audio_buffer.commit"})
-first, second = ws.event(), ws.event()
-assert first["type"] == second["type"] == "input_audio_buffer.committed", (first, second)
+# The first commit's transcription can begin, and send its deltas, before the second commit is acknowledged.
+committed, done = [], []
+while len(committed) < 2:
+    e = ws.event()
+    if e["type"] == "input_audio_buffer.committed":
+        committed.append(e)
+    elif e["type"].endswith((".completed", ".failed")):
+        done.append(e)
+first, second = committed
 assert transcribe([], [("file", "x.wav", wav24(pcms[1]))])[0] == 200
-done = []
 while len(done) < 2:
     e = ws.event()
     if e["type"].endswith((".completed", ".failed")):
@@ -367,9 +432,10 @@ else:
     raise SystemExit("no reading stopped when its buffer was committed: " + "".join(list(server.lines)[-5:]))
 print("realtime: a reading under way when its buffer was committed stopped, and the commit was recognized whole")
 
-# server_vad: the dumps joined with silences of 1.5 s, appended in pieces of 20 ms, are cut into the regions speech vad
-# finds in the same samples on the CPU, which the server's detection runs on too; each region is committed and
-# recognized as its samples sent as a WAV file, and their texts join into what chunking_strategy gives the whole.
+# server_vad: the dumps joined with silences of 1.5 s, appended in pieces of 20 ms, are cut into the regions of the speech
+# speech vad finds in the same samples on the CPU, which the server's detection runs on too, padded as transcription by
+# regions pads them; each region is committed and recognized as its samples sent as a WAV file, and their texts join into
+# what chunking_strategy gives the whole.
 alls = [pcm24(read_npy(os.path.join(d, "audio.npy"))) for d in dumps]
 silence = b"\0" * 2 * 36000
 joined = b"".join(p + silence for p in alls)
@@ -377,9 +443,10 @@ folder = tempfile.mkdtemp()
 path = os.path.join(folder, "joined.wav")
 with open(path, "wb") as f:
     f.write(wav24(joined))
-detection = ["--threshold", "0.5", "--speech-pad-ms", "300", "--min-silence-duration-ms", "500", "--max-speech-duration-s", "10"]
-regions = json.loads(subprocess.run([speech, "vad", vad, "--device", "cpu", "--threads", "1", "--format", "json", *detection, path],
-                                    capture_output=True, check=True).stdout)["regions"]
+detection = region_cut.detection_flags(0.5, 300, 500, 10)
+speech_found = json.loads(subprocess.run([speech, "vad", vad, "--device", "cpu", "--threads", "1", "--format", "json", *detection, path],
+                                         capture_output=True, check=True).stdout)["regions"]
+regions = [{"start": s, "end": e} for s, e in region_cut.padded([(r["start"], r["end"]) for r in speech_found], 300, 500, len(joined) / 48000)]
 shutil.rmtree(folder)
 assert len(regions) >= len(alls), regions
 vws = server.websocket("/v1/realtime")
@@ -417,7 +484,20 @@ assert [e["previous_item_id"] for e in events if e["type"] == "input_audio_buffe
 status, _, body = transcribe([("chunking_strategy", "auto")], [("file", "x.wav", wav24(joined))])
 assert status == 200 and json.loads(body)["text"] == joined_transcript(parts, False)["text"], (body, parts)
 print(f"realtime server_vad: {len(items)} utterances of {len(joined) / 48000:.1f} s appended in pieces of 20 ms, each at the bounds of "
-      f"speech vad's region and completed with the text of its samples as a file, joined into chunking_strategy's text")
+      f"its region and completed with the text of its samples as a file, joined into chunking_strategy's text")
+# A region is committed once silence_duration_ms of silence has followed its speech: the first dump's audio up to 580 ms
+# after its last speech commits every region of it. The detection takes the 500 ms in its chunks of 32 ms, 512 ms and the
+# chunk itself, and its resampler holds back 4.3 ms; Silero VAD's own padding would wait for 600 ms, and 640 ms of audio.
+within = [r for r in speech_found if r["end"] < len(alls[0]) / 48000]
+ows = server.websocket("/v1/realtime")
+assert ows.event()["type"] == "session.created"
+ows.send(session({"model": name}, {"type": "server_vad"}))
+assert ows.event()["type"] == "session.updated"
+appended(ows, joined[:2 * round((within[-1]["end"] + 0.58) * 24000)], 960)
+events = settle(ows)
+assert sum(e["type"] == "input_audio_buffer.committed" for e in events) == len(within), events
+ows.close()
+print(f"realtime server_vad: the {len(within)} utterances of the first dump committed with 580 ms of audio after its last speech")
 # Appended as fast as it is said, an utterance gets deltas after its speech started and before its commit.
 paced(vws, longest + silence)
 events = settle(vws)

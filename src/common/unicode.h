@@ -13,6 +13,8 @@ enum class UnicodeVersion : uint8_t {
     V9 = 9,
     /** The tables of Python 3.10's unicodedata. */
     V13 = 13,
+    /** The tables of Python 3.12's unicodedata. */
+    V15 = 15,
 };
 
 /** The NFC of `text` by the tables of `version`. */
@@ -23,6 +25,19 @@ std::vector<uint32_t> nfkc(const std::vector<uint32_t> & text, UnicodeVersion ve
 
 /** Whether Python's str.isspace() takes `cp` for whitespace, which str.strip() removes; Python 3.10 and 3.12 agree. */
 bool python_space(uint32_t cp);
+
+/**
+ * `text` as Python 3.10's str.lower() writes it: each code point as its full lowercase mapping, which is two code points
+ * for U+0130, and a capital sigma as the final sigma where CPython takes it to end a word, after a cased character and
+ * before none, with the case-ignorable characters between them looked past.
+ */
+std::vector<uint32_t> python_lower(const std::vector<uint32_t> & text);
+
+/** `text` as Python 3.12's str.casefold() writes it: each code point as its full case folding, Unicode 15.0's. */
+std::vector<uint32_t> python_casefold(const std::vector<uint32_t> & text);
+
+/** Whether Python 3.10's str.isdigit() takes `cp` for a digit, a character whose numeric type is Digit or Decimal. */
+bool python_digit(uint32_t cp);
 
 /**
  * The general categories of Unicode 15.0, as Python 3.12's unicodedata.category() gives them and the tokenizers library's

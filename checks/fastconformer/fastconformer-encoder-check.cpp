@@ -13,7 +13,6 @@
 #include "reference-dumps.h"
 #include "fastconformer/encoder.h"
 #include "fastconformer/layout.h"
-#include "ggml-cpu.h"
 #include "npy.h"
 #include "weight-types.h"
 
@@ -43,11 +42,13 @@ int main(int argc, char ** argv) {
             // precision and sums in float32, and ggml's CPU dot product with F16 weights also sums in half precision on
             // ARM (vfmaq_f16). Half precision loses most where v3's layers carry values of 250 to 500, and in the
             // near-silent frames between the utterances of reazonspeech's long inputs, where the error grows from
-            // 70 dB at the first layer to 42 dB at the thirteenth in a few frames; the text stays NeMo's. In float32 on
-            // the CPU a wrong operation shows at once: local attention whose band misses one frame on one side gives
-            // 27 to 50 dB, so that case takes 90 dB, and the half-precision ones 25 dB.
-            const bool float32 = ggml_backend_is_cpu(backend) && model.tensor("blk.0.ff1_up.weight")->type == GGML_TYPE_F32;
-            const double threshold_db = float32 ? 90 : 25;
+            // 70 dB at the first layer to 42 dB at the thirteenth in a few frames; the text stays NeMo's. With the
+            // package's half second of silence around them (2026-12-12), the 311 s input gives 86.9 dB on the CPU with
+            // F32 weights, its error growing layer by layer from 122 dB after the subsampling. In float32 on the CPU a
+            // wrong operation shows at once: local attention whose band misses one frame on one side gives 27 to 50 dB,
+            // so that case takes 80 dB, and the half-precision ones 25 dB.
+            const bool float32 = is_cpu_backend(backend) && model.tensor("blk.0.ff1_up.weight")->type == GGML_TYPE_F32;
+            const double threshold_db = float32 ? 80 : 25;
             std::printf("encoder output threshold: %.0f dB\n", threshold_db);
             ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
             for (const auto & d : reference_dumps(args[2], model)) {

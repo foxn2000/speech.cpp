@@ -1,5 +1,9 @@
 #include "utf8.h"
 
+#ifdef _WIN32
+#include <filesystem>
+#endif
+
 namespace {
 
 /**
@@ -38,13 +42,6 @@ size_t sequence(const std::string & s, size_t i, bool & whole) {
 }
 
 }  // namespace
-
-size_t utf8_scalar_length(const std::string & s, size_t i) {
-    if (i >= s.size()) return 0;
-    bool whole;
-    const size_t len = sequence(s, i, whole);
-    return whole ? len : 0;
-}
 
 std::optional<std::vector<uint32_t>> decode_utf8(const std::string & s) {
     std::vector<uint32_t> out;
@@ -93,4 +90,19 @@ std::string replace_invalid_utf8(const std::string & s) {
         i += len;
     }
     return out;
+}
+
+FILE * open_file(const std::string & path, const char * mode) {
+#ifdef _WIN32
+    std::wstring wmode;
+    for (const char * p = mode; *p; p++) wmode += (wchar_t) (unsigned char) *p;
+#ifdef _MSC_VER
+    FILE * f = nullptr;
+    return _wfopen_s(&f, std::filesystem::u8path(path).c_str(), wmode.c_str()) == 0 ? f : nullptr;
+#else
+    return _wfopen(std::filesystem::u8path(path).c_str(), wmode.c_str());
+#endif
+#else
+    return std::fopen(path.c_str(), mode);
+#endif
 }

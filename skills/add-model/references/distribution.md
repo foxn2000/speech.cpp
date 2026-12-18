@@ -2,22 +2,22 @@
 
 ## Hugging Face
 
-- One repository per upstream model, `sakasegawa/<Upstream name>-GGUF`, holding the recommended file and the other
+The release skill's [Model files](../../release/SKILL.md#2-model-files-only-when-a-file-changes) section says how to
+make the files, write their information and card, and upload them. For a new model:
+
+- One repository per upstream model, `sakasegawa/<Upstream name>-GGUF`, holds the file a name fetches and the other
   types, each with `<file>.json`, the output of `speech info --json <file>`.
-- The card (README.md) follows the release skill's references/model-card.md.
-- A file of a new layout replaces the old one in the same repository; the old one stays in the history, and programs
+- The card (README.md) follows the release skill's [model card](../../release/references/model-card.md).
+- A file of a new layout replaces the old one in the same repository. The old one stays in the history, and programs
   that pin the old revision keep working.
-- **Upload only when the maintainer approves**, with `hf upload <repo> <file>` after checking the file's SHA-256
-  against the one you checked with.
-- Lower-bit files (Q6_K, Q5_K, Q4_K) are published only with their measured accuracy, and never as the recommended
-  file.
+- **Upload only when the maintainer approves.**
 
 ## The catalog
 
-`tools/catalog/catalog.json` lists, for each model, its name, repository, recommended type and the languages it is the
-one to start with; `python3 tools/catalog/update_catalog.py` fills in the revision, files, sizes, SHA-256 values, task
-and languages from Hugging Face and the `.json` beside each file. Run it after every upload, and review its diff like
-code: a release ships the files it was checked with.
+`tools/catalog/catalog.json` lists, for each model, its name, repository, the type its name fetches and the languages
+it is the one to start with. `python3 tools/catalog/update_catalog.py` fills in the revision, files, sizes, SHA-256
+values, task and languages from Hugging Face and the `.json` beside each file. Run it after every upload, and review its
+diff like code: a release ships the files it was checked with.
 
 ## speech-bench
 
@@ -27,9 +27,11 @@ speech-bench (github.com/nyosegawa/speech-bench) measures accuracy and speed acr
 - When its `adapters/` has none for the model's official implementation, add one: a uv project that pins the official
   code by commit and PyTorch and the rest by `uv.lock`, as `reference/<family>/` does, and runs on MPS on macOS and on
   CUDA on Windows.
-- Recognition: Common Voice 8.0 Japanese (CER and CER with accepted spellings) and FLEURS. Synthesis: 20 sentences with a
-  fixed voice and seed; time to first audio (p50, p90 and p99), RTFx, CER of a transcription, voice similarity, gaps and
-  load time. Both: peak memory, and VRAM on Windows, as the release skill measures them.
+- Recognition: asr-ja-bench for Japanese (jacer's CER strict and flex) and FLEURS for other languages.
+- Synthesis: 20 sentences with a fixed voice and seed; time to first audio (p50, p90 and p99), RTFx, CER of a
+  transcription, voice similarity, gaps and load time.
+- Both: peak memory, and VRAM on Windows, as the release skill's [numbers](../../release/SKILL.md#4-the-numbers)
+  section measures them.
 - Compare with the official implementation and the other runtimes on the same day, under the same conditions, with
-  nothing else running. A release candidate is measured from a local build (`SPEECH_BENCH_SPEECH_CPP`).
+  nothing else running. Compare builds made the same way, as that section says.
 - Never publish measurements of private recordings.

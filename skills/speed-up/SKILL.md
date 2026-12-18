@@ -6,15 +6,14 @@ description: Make a speech.cpp model faster or lighter in memory, and show it wi
 # Making a model faster or smaller
 
 A speed-up goes in only when a measurement shows a gain beyond the noise and the output stays what the checks allow.
-Everything below protects those two. Read AGENTS.md first; a change inside a ggml kernel also follows the ggml-fork
-skill.
+Everything below protects those two. A change inside a ggml kernel also follows the ggml-fork skill.
 
 ## 1. Find where the time goes
 
 - Time each stage before choosing what to change: a stage that takes 5% of a request cannot give more than 5%.
-  `measure/` times the stages of Qwen3-ASR, FastConformer, Qwen3-TTS and Irodori-TTS (`<family>-timing`, built with
-  the checks) and Irodori-TTS with and without a caption through the worker (`irodori-caption-timing.py`); each prints
-  its usage.
+  `measure/` times the stages of Qwen3-ASR, FastConformer, Qwen3-TTS, Irodori-TTS and SEMamba and the steps of Haru's
+  conversation (`<family>-timing`, built with the checks), and Irodori-TTS with and without a caption through the
+  worker (`irodori-caption-timing.py`). Each prints its usage.
 - Where no tool covers the stage, add timers on an experiment branch and never on main. A timing tool worth running
   again goes into `measure/` in a pull request of its own, written as the ones there are.
 - Measure memory as well: the peak of the process, and what each stage allocates on the device.
@@ -23,8 +22,8 @@ skill.
 
 - Try ideas on an experiment branch in a worktree of its own, behind environment switches, so that one build compares
   them. That branch is a measurement aid and never merges.
-- An idea that gains is written again in a pull request from `origin/main`, without switches, as AGENTS.md's code rules
-  ask, and measured again on that build: the reimplementation is not the prototype.
+- An idea that gains is written again in a pull request from `origin/main`, without switches, as AGENTS.md's
+  [Code](../../AGENTS.md#code) rules ask, and measured again on that build: the reimplementation is not the prototype.
 
 ## 3. Measure
 
@@ -32,22 +31,10 @@ skill.
   alternate them (A B A B …), at least 3 rounds; report the median of each build, and p50, p90 and p99 where the
   requests differ in length.
 - The first request after loading compiles kernels and fills caches; measure it apart from the rest.
-- Use the names the docs use, each with its condition (the model, the type, the device and backend, the inputs, the
-  date):
-
-  | Figure | What it is |
-  |---|---|
-  | RTFx | seconds of audio over seconds of wall time; higher is faster |
-  | time to first audio | from a synthesis request to its first chunk |
-  | latency | from a recognition or detection request to its result |
-  | load time | from loading the model to its first request being accepted |
-  | peak memory | the process's peak: "peak memory footprint" of `/usr/bin/time -l` on macOS |
-  | VRAM | the GPU's memory in use, its peak above the start, on Windows (windows-check) |
-
-- Several agents on one machine serialize their GPU work with a lock held for one run, not for a whole loop
-  (`/usr/bin/lockf -k <lock file> <command>`), build with a bounded `-j`, and wait for a background job by its
-  notification or by a file it writes. Never wait with a `pgrep -f` loop: the waiting shell's own command line holds
-  the pattern, so it matches itself and never ends.
+- Use the figures and names of the release skill's [table](../release/SKILL.md#what-is-measured), each with its
+  condition (the model, the type, the device and backend, the inputs, the date).
+- Share the machine as AGENTS.md's [Build and check](../../AGENTS.md#build-and-check) says: GPU work under a lock held
+  for one run, a bounded `-j`, and no `pgrep -f` loop.
 
 ## 4. Check the output
 

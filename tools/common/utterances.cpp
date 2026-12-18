@@ -1,10 +1,8 @@
 #include "utterances.h"
 
+#include <algorithm>
 #include <chrono>
 #include <stdexcept>
-#include <variant>
-
-#include "regions.h"
 
 namespace utterances {
 
@@ -33,29 +31,20 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
 
 }  // namespace
 
-Detection::Detection(speech_model * model, std::shared_ptr<const void> keep, std::vector<RequestOption> options, int rate)
-    : model_(model), keep_(std::move(keep)), options_(std::move(options)), rate_(rate) {
+Detection::Detection(speech_model * model, std::shared_ptr<const void> keep, const std::vector<RequestOption> & options, int rate)
+    : model_(model), keep_(std::move(keep)), cut_(model, options), rate_(rate) {
     if (rate < kLowestRate) {
         throw Failure(speech_status_name(SPEECH_ERROR_INVALID_ARGUMENT), "audio",
                       "audio at " + std::to_string(rate) + " Hz is below the " + std::to_string(kLowestRate) +
                           " Hz that detecting speech as it arrives takes; resample it to " + std::to_string(kLowestRate) + " Hz or more");
     }
     start();
-    const ModelInfo info = model_info(model_);
-    const auto milliseconds = [&](speech_option option) {
-        for (const RequestOption & o : options_) {
-            if (o.option == option) return (double) std::get<int64_t>(o.value);
-        }
-        int64_t value = 0;
-        check(speech_model_info_option_default_int(info.get(), option, &value));
-        return (double) value;
-    };
-    reach_back_ = milliseconds(SPEECH_OPT_SPEECH_PAD_MS) / 1000 + kReachMargin;
+    reach_back_ = cut_.before() + kReachMargin;
 }
 
 void Detection::start() {
     const Request request = new_request(model_);
-    apply_options(request.get(), options_);
+    apply_options(request.get(), cut_.detection());
     speech_detection * raw = nullptr;
     check(speech_detection_start(request.get(), rate_, &raw));
     detection_.reset(raw);
@@ -78,10 +67,10 @@ size_t Detection::region_count() const {
     return speech_detection_region_count(detection_.get());
 }
 
-std::pair<double, double> Detection::region(size_t index) const {
-    double start = 0, end = 0;
-    check(speech_detection_region(detection_.get(), index, &start, &end));
-    return {start, end};
+Region Detection::region(size_t index) const {
+    Region r;
+    check(speech_detection_region(detection_.get(), index, &r.start, &r.end));
+    return r;
 }
 
 std::optional<std::pair<double, bool>> Detection::speaking() const {
@@ -91,8 +80,14 @@ std::optional<std::pair<double, bool>> Detection::speaking() const {
     return std::make_pair(start, kept != 0);
 }
 
-Assembly::Assembly(Recognizer & recognizer, int rate, std::function<void(const Event &)> emit)
-    : recognizer_(recognizer), rate_(rate), emit_(std::move(emit)) {
+std::optional<double> Detection::ending() const {
+    double end = 0;
+    if (!speech_detection_ending(detection_.get(), &end)) return std::nullopt;
+    return end;
+}
+
+Assembly::Assembly(Recognizer & recognizer, int rate, std::function<void(const Event &)> emit, Enhancer * enhancer)
+    : recognizer_(recognizer), enhancer_(enhancer), rate_(rate), emit_(std::move(emit)) {
     worker_ = std::thread([this] { work(); });
 }
 
@@ -112,9 +107,11 @@ Assembly::~Assembly() {
 void Assembly::ask(std::optional<Asked> asked) {
     std::lock_guard<std::mutex> lock(mutex_);
     asked_ = std::move(asked);
-    // Readings asked otherwise would not agree as two readings of the same request do.
+    // Readings asked otherwise would not agree as two readings of the same request do, and would not be the recognition
+    // a commit asks for.
     if (reading_) reading_->cancel();
     if (current_) current_->last_reading.clear();
+    ending_.reset();
     changed_.notify_all();
 }
 
@@ -133,6 +130,8 @@ void Assembly::detect(std::unique_ptr<Detection> detection) {
     origin_ = heard_;
     pushed_ = 0;
     regions_ = 0;
+    held_.clear();
+    from_ = 0;
 }
 
 void Assembly::manual() {
@@ -209,6 +208,7 @@ void Assembly::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (reading_) reading_->cancel();
     current_.reset();
+    ending_.reset();
     keep_from(heard_);
     if (detection_) restart_detection();
 }
@@ -242,11 +242,34 @@ double Assembly::heard() const {
     return (double) heard_ / rate_;
 }
 
-void Assembly::take_regions() {
+void Assembly::take_regions(bool ended) {
+    const RegionCut & cut = detection_->cut();
+    const double length = (double) pushed_ / rate_;
     const auto at = [&](double seconds) { return origin_ + region_samples(Region{seconds, seconds}, rate_, pushed_).first; };
-    for (const size_t count = detection_->region_count(); regions_ < count; regions_++) {
-        const std::pair<double, double> region = detection_->region(regions_);
-        const uint64_t first = at(region.first), last = at(region.second);
+    for (const size_t count = detection_->region_count(); regions_ < count; regions_++) held_.push_back(detection_->region(regions_));
+    const std::optional<std::pair<double, bool>> speaking = detection_->speaking();
+    // The detection gives a region that silence ended once that silence has passed, and one that max_speech_duration_s cut
+    // with the speech after it begun, or, where it cut the speech itself, before the speech after it has begun; such a
+    // region waits for that speech to be kept or dropped, or for the silence, so that its padding is the one RegionCut
+    // gives the whole audio, in which the speech after it is a region's only where it was kept.
+    while (!held_.empty()) {
+        const Region speech = held_.front();
+        std::optional<double> next;
+        bool unsure = false;
+        if (held_.size() > 1) {
+            next = held_[1].start;
+        } else if (speaking && speaking->first - speech.end < cut.silence()) {
+            if (speaking->second) next = speaking->first;
+            else unsure = true;
+        }
+        if (!ended && (unsure || (!next && length - speech.end < cut.silence()))) {
+            if (current_) current_->ends_at = 0;
+            return;
+        }
+        const Region region = cut.pad(speech, from_, next, length);
+        held_.pop_front();
+        from_ = region.end;
+        const uint64_t first = at(region.start), last = at(region.end);
         if (current_ && current_->start != first) drop_current();
         if (!current_) current_ = Utterance{next_++, first, false, first, "", "", ""};
         announce(*current_);
@@ -257,7 +280,6 @@ void Assembly::take_regions() {
         send(stopped);
         commit_samples(current_->number, first, last);
     }
-    const std::optional<std::pair<double, bool>> speaking = detection_->speaking();
     if (!speaking) {
         if (current_) drop_current();
         // The audio before what a region still to come may reach back to lies outside every region.
@@ -265,11 +287,15 @@ void Assembly::take_regions() {
         if (heard_ - buffer_ > reach) keep_from(heard_ - reach);
         return;
     }
-    const uint64_t start = at(speaking->first);
+    const uint64_t start = at(std::max(speaking->first - cut.before(), from_));
     if (current_ && current_->start != start) drop_current();
     if (!current_) current_ = Utterance{next_++, start, false, start, "", "", ""};
     keep_from(start);
     if (speaking->second) announce(*current_);
+    // The end the region takes where the silence after its speech lasts, as RegionCut pads it, which a reading reads to
+    // once its audio is there; the sample is the one at() gives the region's end once the audio holds it.
+    const std::optional<double> ending = current_->announced ? detection_->ending() : std::nullopt;
+    current_->ends_at = ending ? origin_ + region_samples(Region{*ending + cut.after(), 0}, rate_, SIZE_MAX).first : 0;
 }
 
 void Assembly::announce(Utterance & u) {
@@ -299,20 +325,29 @@ void Assembly::commit_samples(uint64_t number, uint64_t first, uint64_t last) {
     committed.utterance = number;
     committed.recognized = asked_.has_value();
     send(committed);
-    if (reading_) reading_->cancel();
+    // The reading of the same samples, under way or ended, completes the commit; a reading of other samples stops.
+    std::shared_ptr<Ending> ending = std::move(ending_);
+    if (ending && !(ending->number == number && ending->first == first && ending->last == last)) ending.reset();
+    if (reading_ && !(ending && !ending->done)) reading_->cancel();
     if (asked_) {
         Final f;
         f.number = number;
         f.first = first;
         f.last = last;
+        f.ending = std::move(ending);
         f.diarized = diarized_;
         if (current_ && current_->number == number) {
             f.sent = current_->sent;
             f.draft = current_->last_reading;
         }
         f.asked = *asked_;
-        // The recognition takes its place as the utterance is committed, so that it runs before what comes later.
+        // The recognition takes its place as the utterance is committed, so that it runs before what comes later, and its
+        // enhancement, which runs before it, takes its own first.
         try {
+            if (f.asked.enhance) {
+                if (!enhancer_) throw std::logic_error("an assembly without an enhancer asked to enhance its utterances");
+                f.enhancement = enhancer_->reserve();
+            }
             f.reservation = recognizer_.reserve(f.asked);
             f.samples.assign(audio_.begin() + (long) (first - buffer_), audio_.begin() + (long) (last - buffer_));
             f.length = f.samples.size();
@@ -345,7 +380,7 @@ void Assembly::end_detection() {
     const auto t0 = std::chrono::steady_clock::now();
     detection_->end();
     detecting_ += seconds_since(t0);
-    take_regions();
+    take_regions(true);
     detection_.reset();
 }
 
@@ -354,6 +389,9 @@ void Assembly::restart_detection() {
     origin_ = heard_;
     pushed_ = 0;
     regions_ = 0;
+    held_.clear();
+    from_ = 0;
+    ending_.reset();
 }
 
 void Assembly::begin_manual_utterance() {
@@ -362,7 +400,11 @@ void Assembly::begin_manual_utterance() {
 }
 
 bool Assembly::reading_due() const {
-    return asked_ && current_ && finals_.empty() && heard_ >= current_->read_to + (uint64_t) (kReadAgainAfter * rate_);
+    if (!asked_ || !current_ || !finals_.empty()) return false;
+    // While the silence after the speech goes on, one reading reads the utterance to where that silence would end it,
+    // once the audio is there, and none reads the silence after it.
+    if (current_->ends_at) return heard_ >= current_->ends_at && current_->read_to != current_->ends_at;
+    return heard_ >= current_->read_to + (uint64_t) (kReadAgainAfter * rate_);
 }
 
 void Assembly::send(const Event & e) {
@@ -406,8 +448,17 @@ void Assembly::work() {
             e.utterance = f.number;
             try {
                 if (f.refused) std::rethrow_exception(f.refused);
-                std::optional<Transcript> t =
-                    recognizer_.transcribe(*f.reservation, f.asked, std::move(f.samples), rate_, *cancellation, f.number, false, f.draft);
+                // This thread ran the reading that completes it before it took the commit, which came after.
+                std::optional<Transcript> t = f.ending ? f.ending->transcript : std::nullopt;
+                if (!t) {
+                    std::optional<std::pair<std::vector<float>, int>> audio(std::make_pair(std::move(f.samples), rate_));
+                    if (f.enhancement) {
+                        audio = enhancer_->enhance(*f.enhancement, std::move(audio->first), rate_, *cancellation);
+                        // The enhancement's place passes as soon as it has ended.
+                        f.enhancement.reset();
+                    }
+                    if (audio) t = recognizer_.transcribe(*f.reservation, f.asked, std::move(audio->first), audio->second, *cancellation, f.number, false, f.draft);
+                }
                 if (t) {
                     e.kind = Event::Kind::Completed;
                     e.transcript = std::move(*t);
@@ -417,7 +468,8 @@ void Assembly::work() {
                 e.kind = Event::Kind::Failed;
                 e.failure = std::current_exception();
             }
-            // The place passes as soon as the recognition has ended.
+            // The places pass as soon as the recognition has ended.
+            f.enhancement.reset();
             f.reservation.reset();
             lock.lock();
             final_.reset();
@@ -444,7 +496,8 @@ void Assembly::work() {
             continue;
         }
         const uint64_t number = current_->number;
-        current_->read_to = heard_;
+        const uint64_t to = current_->ends_at ? current_->ends_at : heard_;
+        current_->read_to = to;
         const Asked asked = *asked_;
         // A reading takes its place once it is due, with the mutex held, so that a commit accepted before it runs first,
         // and one accepted after it, which this thread recognizes next, after it.
@@ -456,9 +509,13 @@ void Assembly::work() {
             busy_ = false;
             continue;
         }
-        std::vector<float> samples(audio_.begin() + (long) (current_->start - buffer_), audio_.end());
+        std::vector<float> samples(audio_.begin() + (long) (current_->start - buffer_), audio_.begin() + (long) (to - buffer_));
         // Each reading reads the utterance from its start again, and the reading before is the likeliest text of this one.
         const std::string draft = current_->last_reading;
+        // A reading to where the silence would end the utterance is the recognition its commit would run, unless the
+        // utterance is enhanced before its recognition.
+        std::shared_ptr<Ending> ending;
+        if (current_->ends_at && !asked.enhance) ending = ending_ = std::make_shared<Ending>(Ending{number, current_->start, to});
         const std::shared_ptr<Cancellation> cancellation = reading_ = std::make_shared<Cancellation>();
         lock.unlock();
         std::optional<Transcript> t;
@@ -471,6 +528,10 @@ void Assembly::work() {
         lock.lock();
         reading_.reset();
         busy_ = false;
+        if (ending) {
+            ending->done = true;
+            if (!cancellation->cancelled()) ending->transcript = t;
+        }
         changed_.notify_all();
         if (!t || cancellation->cancelled() || !current_ || current_->number != number) continue;
         current_->agreed = agreed_beginning(current_->last_reading, t->text);

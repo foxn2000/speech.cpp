@@ -26,6 +26,28 @@ inline ggml_tensor * mul_mat_id(ggml_context * ctx, ggml_tensor * experts, ggml_
 }
 
 /**
+ * mul_mat() of activations that keep float32's range on every device: Metal and Vulkan otherwise stage the activations
+ * of their matrix kernels in half precision, and the CPU those of an F16 matrix, which turns a value past 65504 into
+ * inf. The FFN down projections of a transformer pretrained as a language model, or one that predicts audio tokens one
+ * at a time, take it, since their inputs reach that range at some tokens: 19,103 in Drama-3's experts, 86,682 in
+ * Drama-3-Japanese's, 14,904 in Qwen3-ASR 1.7B's decoder and 188,823 in Qwen3-TTS 0.6B's code predictor, where the
+ * FFN down projections of the audio encoders, codecs and DiTs stay below 240 (CPU, 2026-11-29); as do the projections of
+ * RE-USE's Mamba blocks, whose inputs reach 7.07e4.
+ */
+inline ggml_tensor * mul_mat_f32_activations(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b) {
+    ggml_tensor * t = mul_mat(ctx, a, b);
+    ggml_prec_set_src(t, GGML_PREC_F32, 1);
+    return t;
+}
+
+/** mul_mat_id() of activations that keep float32's range on every device, as mul_mat_f32_activations() keeps them. */
+inline ggml_tensor * mul_mat_id_f32_activations(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * b, ggml_tensor * ids) {
+    ggml_tensor * t = mul_mat_id(ctx, experts, b, ids);
+    ggml_prec_set_src(t, GGML_PREC_F32, 1);
+    return t;
+}
+
+/**
  * Computes `gf`, whose tensors have their memory, on `backend`. A backend that runs out of memory while it computes
  * throws an Error of Fault::OutOfMemory, and one that fails otherwise an Error of Fault::Device.
  */

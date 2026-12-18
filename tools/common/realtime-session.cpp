@@ -55,6 +55,7 @@ const JsonValue * given(const JsonValue & object, const char * name) {
 
 const char * const kTurns = "session.audio.input.turn_detection";
 const char * const kDiarization = "session.audio.input.diarization";
+const char * const kNoiseReduction = "session.audio.input.noise_reduction";
 
 /** The diarization options of a diarization that is not null: its members, each named as a request option. */
 std::vector<RequestOption> diarization_options(const JsonValue & diarization) {
@@ -79,10 +80,59 @@ std::vector<RequestOption> diarization_options(const JsonValue & diarization) {
     return out;
 }
 
+/** OpenAI's keywords, an array of strings, as the lines of the option keywords, one a keyword. */
+std::string keyword_lines(const JsonValue & keywords, const std::string & param) {
+    if (keywords.kind != JsonValue::Kind::Array) {
+        throw refusal("invalid_type", param, param + " is " + json_excerpt(keywords) + "; give an array of strings, one a keyword.");
+    }
+    std::string lines;
+    for (size_t i = 0; i < keywords.items.size(); i++) {
+        const std::string & keyword = string_at(keywords.items[i], param);
+        if (keyword.find_first_of("\r\n") != std::string::npos) {
+            throw refusal("invalid_value", param, "A keyword holds a line break; give each keyword, with its readings, as one string of one line.");
+        }
+        lines += (i ? "\n" : "") + keyword;
+    }
+    return lines;
+}
+
+/** The lines of the option keywords as OpenAI's array of keywords. */
+std::string keywords_json(const std::string & lines) {
+    std::string out = "[";
+    for (size_t start = 0; !lines.empty() && start <= lines.size();) {
+        const size_t end = std::min(lines.find('\n', start), lines.size());
+        out += (start ? "," : "") + json_string(lines.substr(start, end - start));
+        start = end + 1;
+    }
+    return out + "]";
+}
+
 /** Whether two lists of options set the same values in the same order. */
 bool same(const std::vector<RequestOption> & a, const std::vector<RequestOption> & b) {
     return std::equal(a.begin(), a.end(), b.begin(), b.end(),
                       [](const RequestOption & x, const RequestOption & y) { return x.option == y.option && x.value == y.value; });
+}
+
+/** Whether two configurations ask their recognitions alike: neither transcribes, or both do with one model and options. */
+bool same(const std::optional<utterances::Asked> & a, const std::optional<utterances::Asked> & b) {
+    return a.has_value() == b.has_value() && (!a || (a->model == b->model && same(a->options, b->options) && a->enhance == b->enhance));
+}
+
+/**
+ * The type of a noise_reduction that is not null, near_field or far_field, which both run the enhancement model the host
+ * holds.
+ */
+std::string noise_reduction(const JsonValue & reduction) {
+    object_at(reduction, kNoiseReduction);
+    const std::string at = kNoiseReduction;
+    only(reduction, at, {"type"});
+    const JsonValue * type = reduction.member("type");
+    if (!type) throw refusal("missing_required_parameter", at + ".type", "noise_reduction needs its type; give \"near_field\" or \"far_field\".");
+    const std::string & kind = string_at(*type, at + ".type");
+    if (kind != "near_field" && kind != "far_field") {
+        throw refusal("invalid_value", at + ".type", "The noise reduction " + json_string(kind) + " is not one of \"near_field\" and \"far_field\".");
+    }
+    return kind;
 }
 
 /**
@@ -135,12 +185,13 @@ std::vector<RequestOption> Session::Config::options() const {
     std::vector<RequestOption> out;
     if (language) out.push_back({SPEECH_OPT_LANGUAGE, *language});
     if (prompt) out.push_back({SPEECH_OPT_PROMPT, *prompt});
+    out.insert(out.end(), keywords.begin(), keywords.end());
     return out;
 }
 
 std::optional<utterances::Asked> Session::Config::asked() const {
     if (!transcribe) return std::nullopt;
-    return utterances::Asked{model.value_or(""), options()};
+    return utterances::Asked{model.value_or(""), options(), noise_reduction.has_value()};
 }
 
 std::unique_ptr<utterances::Reservation> Session::Reader::reserve(const utterances::Asked & asked) {
@@ -148,16 +199,25 @@ std::unique_ptr<utterances::Reservation> Session::Reader::reserve(const utteranc
 }
 
 std::optional<Transcript> Session::Reader::transcribe(utterances::Reservation & reservation, const utterances::Asked & asked,
-                                                      std::vector<float> samples, int, Cancellation & cancellation, uint64_t utterance,
+                                                      std::vector<float> samples, int rate, Cancellation & cancellation, uint64_t utterance,
                                                       bool provisional, const std::string & draft) {
     // A reading of an utterance that is not yet announced, which the detection may still drop, takes no item.
-    return models_.transcribe(reservation, std::move(samples), asked.options, cancellation, provisional ? "" : events_.item(utterance), provisional,
+    return models_.transcribe(reservation, std::move(samples), rate, asked.options, cancellation, provisional ? "" : events_.item(utterance), provisional,
                               draft);
 }
 
+std::unique_ptr<utterances::Reservation> Session::Cleaner::reserve() {
+    return models_.reserve_enhancement();
+}
+
+std::optional<std::pair<std::vector<float>, int>> Session::Cleaner::enhance(utterances::Reservation & reservation, std::vector<float> samples, int rate,
+                                                                             Cancellation & cancellation) {
+    return models_.enhance(reservation, std::move(samples), rate, cancellation);
+}
+
 Session::Session(Models & models, std::function<void(const std::string &)> send, size_t limit, const std::string & model)
-    : models_(models), events_(std::move(send)), reader_(models_, events_), limit_(limit),
-      assembly_(reader_, kRate, [this](const utterances::Event & e) { events_.utterance(e); }) {
+    : models_(models), events_(std::move(send)), reader_(models_, events_), cleaner_(models_), limit_(limit),
+      assembly_(reader_, kRate, [this](const utterances::Event & e) { events_.utterance(e); }, &cleaner_) {
     if (!model.empty()) config_.model = model;
     assembly_.ask(config_.asked());
     watcher_ = std::thread([this] { watch(); });
@@ -186,9 +246,15 @@ std::string Session::session_json() {
     std::string transcription = "null";
     if (config_.transcribe) {
         const std::string model = config_.model.value_or(models_.held());
+        std::string keywords;
+        for (const RequestOption & o : config_.keywords) {
+            const std::string member = options_json({o});
+            keywords += "," + (o.option == SPEECH_OPT_KEYWORDS ? "\"keywords\":" + keywords_json(std::get<std::string>(o.value))
+                                                                 : member.substr(1, member.size() - 2));
+        }
         transcription = "{" + (model.empty() ? "" : "\"model\":" + json_string(model) + ",") +
                         "\"language\":" + (config_.language ? json_string(*config_.language) : "null") +
-                        (config_.prompt ? ",\"prompt\":" + json_string(*config_.prompt) : "") + "}";
+                        (config_.prompt ? ",\"prompt\":" + json_string(*config_.prompt) : "") + keywords + "}";
     }
     std::string turns = "null";
     if (config_.turns) {
@@ -204,7 +270,8 @@ std::string Session::session_json() {
     const std::string diarization = config_.diarization ? options_json(*config_.diarization) : "null";
     return "{\"type\":\"transcription\",\"id\":\"" + events_.session_id() + "\",\"object\":\"realtime.transcription_session\",\"audio\":{\"input\":{\"format\":"
            "{\"type\":\"audio/pcm\",\"rate\":" + std::to_string(kRate) + "},\"transcription\":" + transcription +
-           ",\"noise_reduction\":null,\"turn_detection\":" + turns + ",\"diarization\":" + diarization + "}},\"include\":null}";
+           ",\"noise_reduction\":" + (config_.noise_reduction ? "{\"type\":" + json_string(*config_.noise_reduction) + "}" : std::string("null")) +
+           ",\"turn_detection\":" + turns + ",\"diarization\":" + diarization + "}},\"include\":null}";
 }
 
 void Session::tick() {
@@ -319,13 +386,11 @@ void Session::update(const JsonValue & event) {
             if (next.transcribe) {
                 object_at(*transcription, kTranscription);
                 const std::string at = kTranscription;
-                for (const char * own : {"keywords", "delay"}) {
-                    if (given(*transcription, own)) {
-                        throw refusal("unsupported_parameter", at + "." + own,
-                                      at + "." + own + " is not supported; speech.cpp takes the model, the language or languages, and the prompt.");
-                    }
+                if (given(*transcription, "delay")) {
+                    throw refusal("unsupported_parameter", at + ".delay",
+                                  at + ".delay is not supported; speech.cpp takes the model, the language or languages, the prompt and the keywords.");
                 }
-                only(*transcription, at, {"model", "language", "languages", "prompt", "keywords", "delay"});
+                only(*transcription, at, {"model", "language", "languages", "prompt", "keywords", "keywords_alpha", "keywords_guard", "delay"});
                 // A member given sets its value, null taking it away, and one left out keeps it, as OpenAI's
                 // session.update changes only the members it holds.
                 const auto text = [&](const char * name, std::optional<std::string> & into) {
@@ -335,6 +400,27 @@ void Session::update(const JsonValue & event) {
                 text("model", next.model);
                 text("language", next.language);
                 text("prompt", next.prompt);
+                // OpenAI's keywords, each a line of the option, and speech.cpp's own keywords_alpha and keywords_guard,
+                // each set by a value of its option's type, each taken away by null.
+                for (const speech_option option : {SPEECH_OPT_KEYWORDS, SPEECH_OPT_KEYWORDS_ALPHA, SPEECH_OPT_KEYWORDS_GUARD}) {
+                    const std::string param = at + "." + speech_option_name(option);
+                    const JsonValue * value = transcription->member(speech_option_name(option));
+                    if (!value) continue;
+                    next.keywords.erase(std::remove_if(next.keywords.begin(), next.keywords.end(), [&](const RequestOption & o) { return o.option == option; }),
+                                        next.keywords.end());
+                    if (value->kind == JsonValue::Kind::Null) continue;
+                    if (option == SPEECH_OPT_KEYWORDS) {
+                        next.keywords.push_back({option, keyword_lines(*value, param)});
+                        continue;
+                    }
+                    try {
+                        next.keywords.push_back({option, option_from_json(option, *value)});
+                    } catch (const std::invalid_argument & e) {
+                        throw refusal("invalid_type", param, e.what());
+                    }
+                }
+                // In the vocabulary's order, so that the same values given in another order ask the recognition alike.
+                std::sort(next.keywords.begin(), next.keywords.end(), [](const RequestOption & a, const RequestOption & b) { return a.option < b.option; });
                 if (const JsonValue * languages = transcription->member("languages")) {
                     if (transcription->member("language")) throw refusal("invalid_value", at + ".languages", "Give the language or the languages, not both.");
                     next.language.reset();
@@ -351,9 +437,13 @@ void Session::update(const JsonValue & event) {
                 }
             }
         }
-        if (given(*input, "noise_reduction")) {
-            throw refusal("unsupported_parameter", "session.audio.input.noise_reduction",
-                          "Noise reduction is not supported; give session.audio.input.noise_reduction null or leave it out.");
+        if (const JsonValue * reduction = input->member("noise_reduction")) {
+            next.noise_reduction = reduction->kind == JsonValue::Kind::Null ? std::nullopt : std::optional<std::string>(noise_reduction(*reduction));
+            if (next.noise_reduction && !models_.enhances()) {
+                throw refusal("unsupported_value", kNoiseReduction,
+                              "Noise reduction runs a speech enhancement model, and this server holds none. Give speech serve one beside the "
+                              "other models, as in speech serve qwen3-asr-0.6b silero-vad re-use, or give noise_reduction null.");
+            }
         }
         if (const JsonValue * turns = input->member("turn_detection")) {
             next.turns = turns->kind == JsonValue::Kind::Null ? std::nullopt : std::optional<std::vector<RequestOption>>(server_vad(*turns));
@@ -403,8 +493,7 @@ void Session::update(const JsonValue & event) {
         }
     }
     const bool undiarize = config_.diarization && !next.diarization;
-    const bool asked_otherwise = next.transcribe != config_.transcribe || next.model != config_.model || next.language != config_.language ||
-                                 next.prompt != config_.prompt;
+    const bool asked_otherwise = !same(next.asked(), config_.asked());
     const bool manual = config_.turns && !next.turns;
     config_ = next;
     if (asked_otherwise) assembly_.ask(config_.asked());

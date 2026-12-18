@@ -22,7 +22,6 @@
 #include "drama3/codec.h"
 #include "drama3/layout.h"
 #include "drama3/voice-file.h"
-#include "ggml-cpu.h"
 #include "npy.h"
 #include "weight-types.h"
 
@@ -95,7 +94,7 @@ int main(int argc, char ** argv) {
     // encoder and 119.1 dB for the decoder, and on Metal, whose matrix kernel rounds its inputs to half precision, 35.9
     // and 61.9 dB. On the CPU, RoPE tables of float32 rather than of the official bfloat16 give 69.6 dB for the encoder
     // and 82.0 dB for the decoder.
-    const bool cpu = ggml_backend_is_cpu(backend);
+    const bool cpu = is_cpu_backend(backend);
     const double encoder_db = cpu ? 85 : 30, decoder_db = cpu ? 100 : 50;
     bool ok = true;
 

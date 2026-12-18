@@ -13,10 +13,10 @@
 #include "cache.h"
 #include "curl.h"
 #include "failure.h"
-#include "ggml.h"
 #include "sha256.h"
 #include "speech.h"
 #include "terminal.h"
+#include "utf8.h"
 
 namespace fs = std::filesystem;
 
@@ -44,7 +44,7 @@ std::string gigabytes(uint64_t bytes) {
 
 /** Hashes the first `size` bytes of `file`, the part a fetch resumes after. */
 void hash_part(const fs::path & part, uint64_t size, Sha256 & hash) {
-    const std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(part.u8string().c_str(), "rb"), std::fclose);
+    const std::unique_ptr<FILE, int (*)(FILE *)> f(open_file(part.u8string(), "rb"), std::fclose);
     if (!f) throw io_failure("cannot read " + part.u8string());
     std::vector<char> buffer(1 << 20);
     for (uint64_t left = size; left > 0;) {
@@ -137,7 +137,7 @@ fs::path fetch_model(const CatalogChoice & choice, const FetchProgress & progres
 
     std::atomic<uint64_t> done{offset};
     if (offset < file.size) {
-        const std::unique_ptr<FILE, int (*)(FILE *)> out(ggml_fopen(part.u8string().c_str(), "ab"), std::fclose);
+        const std::unique_ptr<FILE, int (*)(FILE *)> out(open_file(part.u8string(), "ab"), std::fclose);
         if (!out) throw io_failure("cannot write " + part.u8string() + "; check that its folder is writable");
         std::vector<std::string> args = {"--fail", "--location", "--silent", "--show-error", "--speed-limit", "1024", "--speed-time", "60"};
         if (offset > 0) args.insert(args.end(), {"--continue-at", std::to_string(offset)});

@@ -16,10 +16,10 @@ on:
         type: boolean
         default: false
 
-# Each platform's job builds speech, the one executable, and libspeech, and packs them with speech.h into the archive
-# a release publishes, speech-<VERSION>-<platform>.zip, on every run: a pull request shows the archive a tag would
-# release, and the release job publishes the same files. The checks are built to keep them compiling, and released in
-# no archive.
+# Each platform's job builds speech, the one executable, and libspeech, or for browsers the library in WebAssembly, and
+# packs them with speech.h into the archive a release publishes, speech-<VERSION>-<platform>.zip, on every run: a pull
+# request shows the archive a tag would release, and the release job publishes the same files. The checks are built to
+# keep them compiling, and released in no archive.
 jobs:
   macos-metal:
     runs-on: macos-15
@@ -68,14 +68,16 @@ jobs:
     runs-on: windows-2025
     env:
       VULKAN_VERSION: 1.4.357.0
-      # ggml is built once, installed with static libraries, and restored from the cache while its commit,
-      # the Vulkan SDK, Visual Studio and these options stay the same: compiling Vulkan's shaders alone takes
-      # over two minutes, which the project's own code does not need repeated. The key names Visual Studio's
-      # version rather than the runner image's, since consecutive runs land on different image versions.
-      # The C runtime is linked in and OpenMP is off, so that a file needs no DLL but Windows' own and the Vulkan
-      # loader: MSVC's OpenMP runtime, vcomp140.dll, comes only with the Visual C++ Redistributable.
+      # ggml is built once, installed with shared libraries and dynamically loaded backends (Vulkan and every x86-64
+      # CPU variant), and restored from the cache while its commit, the Vulkan SDK, Visual Studio and these options
+      # stay the same: compiling Vulkan's shaders alone takes over two minutes, which the project's own code does not
+      # need repeated. The key names Visual Studio's version rather than the runner image's, since consecutive runs
+      # land on different image versions.
+      # The C runtime is linked in and OpenMP is off, so that no file needs a DLL outside Windows' own and this
+      # archive, except ggml-vulkan.dll needing vulkan-1.dll: MSVC's OpenMP runtime, vcomp140.dll, comes only with
+      # the Visual C++ Redistributable.
       CMAKE_OPTIONS: -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-      GGML_OPTIONS: -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
+      GGML_OPTIONS: -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
     steps:
       - uses: actions/checkout@v6
       - name: Name the ggml build
@@ -113,25 +115,30 @@ jobs:
       - name: Check the DLLs each file needs
         run: |
           $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
-          $allowed = @('ADVAPI32.dll', 'KERNEL32.dll', 'SHELL32.dll', 'WS2_32.dll', 'vulkan-1.dll', 'speech.dll')
+          $allowed = @('ADVAPI32.dll', 'KERNEL32.dll', 'SHELL32.dll', 'WS2_32.dll', 'ggml.dll', 'ggml-base.dll', 'speech.dll')
+          $files = @('build/Release/speech.exe', 'build/Release/speech.dll') + (Get-ChildItem ggml-install/bin/ggml*.dll | ForEach-Object { $_.FullName })
           $status = 0
-          foreach ($file in 'speech.exe', 'speech.dll') {
-            $dlls = & $dumpbin /nologo /dependents "build/Release/$file" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' }
-            Write-Output "${file}: $($dlls -join ' ')"
+          foreach ($path in $files) {
+            $name = Split-Path -Leaf $path
+            $fileAllowed = if ($name -eq 'ggml-vulkan.dll') { $allowed + @('vulkan-1.dll') } else { $allowed }
+            $dlls = & $dumpbin /nologo /dependents $path | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' }
+            Write-Output "${name}: $($dlls -join ' ')"
             foreach ($dll in $dlls) {
-              if ($allowed -notcontains $dll) {
-                Write-Output "::error::$file needs $dll, which Windows does not ship and a release does not carry. Link it statically or turn it off."
+              if ($fileAllowed -notcontains $dll) {
+                Write-Output "::error::$name needs $dll, which Windows does not ship and a release does not carry (and only ggml-vulkan.dll may need vulkan-1.dll). Link it statically or turn it off."
                 $status = 1
               }
             }
           }
           exit $status
-      # speech.lib is the import library a program links to use speech.dll.
+      # speech.lib is the import library a program links to use speech.dll. ggml.dll, ggml-base.dll, ggml-vulkan.dll
+      # and the ggml-cpu-*.dll backends sit beside speech.exe and speech.dll so that one archive runs on any x64 CPU
+      # and starts without vulkan-1.dll.
       - name: Package
         run: |
           $archive = "speech-$((Get-Content VERSION -TotalCount 1).Trim())-windows-x64-vulkan.zip"
           New-Item -ItemType Directory package
-          Copy-Item build/Release/speech.exe, build/Release/speech.dll, build/Release/speech.lib, include/speech.h package/
+          Copy-Item build/Release/speech.exe, build/Release/speech.dll, build/Release/speech.lib, include/speech.h, ggml-install/bin/ggml*.dll package/
           Compress-Archive -Path package/* -DestinationPath $archive
           Add-Content $env:GITHUB_ENV "ARCHIVE=$archive"
       - name: Check the archive
@@ -139,8 +146,43 @@ jobs:
           Expand-Archive $env:ARCHIVE unpacked
           $names = (Get-ChildItem unpacked).Name | Sort-Object
           Get-ChildItem unpacked
-          if (Compare-Object $names @('speech.dll', 'speech.exe', 'speech.h', 'speech.lib')) {
-            Write-Output "::error::The archive holds $names, not speech.exe, speech.dll, speech.lib and speech.h."
+          foreach ($required in 'speech.exe', 'speech.dll', 'speech.lib', 'speech.h', 'ggml.dll', 'ggml-base.dll', 'ggml-vulkan.dll', 'ggml-cpu-x64.dll', 'ggml-cpu-haswell.dll') {
+            if ($names -notcontains $required) {
+              Write-Output "::error::The archive is missing $required."
+              exit 1
+            }
+          }
+          $unexpected = $names | Where-Object { $_ -notin @('speech.exe', 'speech.dll', 'speech.lib', 'speech.h', 'ggml.dll', 'ggml-base.dll', 'ggml-vulkan.dll') -and $_ -notmatch '^ggml-cpu-[a-z0-9]+\.dll$' }
+          if ($unexpected) {
+            Write-Output "::error::The archive holds unexpected files: $($unexpected -join ' ')."
+            exit 1
+          }
+          $expectedVersion = "speech.cpp $((Get-Content VERSION -TotalCount 1).Trim()),*"
+          $exe = (Resolve-Path unpacked/speech.exe).Path
+          Push-Location $env:RUNNER_TEMP
+          try {
+            $ver = (& $exe --version) -join ''
+            Write-Output $ver
+            if ($LASTEXITCODE -ne 0 -or $ver -notlike $expectedVersion) {
+              Write-Output "::error::speech.exe --version gave '$ver' (exit $LASTEXITCODE)."
+              exit 1
+            }
+            $devs = (& $exe devices) -join "`n"
+            Write-Output $devs
+            if ($LASTEXITCODE -ne 0 -or $devs -notmatch '(?m)^CPU\b') {
+              Write-Output "::error::speech.exe devices did not list CPU (exit $LASTEXITCODE)."
+              exit 1
+            }
+          } finally {
+            Pop-Location
+          }
+          # Without ggml-vulkan.dll (as on a machine without vulkan-1.dll), speech.exe still starts and lists CPU.
+          Copy-Item unpacked unpacked-cpu-only -Recurse
+          Remove-Item unpacked-cpu-only/ggml-vulkan.dll
+          $devsCpu = (& ./unpacked-cpu-only/speech.exe devices) -join "`n"
+          Write-Output "without ggml-vulkan.dll: $devsCpu"
+          if ($LASTEXITCODE -ne 0 -or $devsCpu -notmatch '(?m)^CPU\b') {
+            Write-Output "::error::speech.exe without ggml-vulkan.dll did not list CPU (exit $LASTEXITCODE)."
             exit 1
           }
       - uses: actions/upload-artifact@v4
@@ -157,15 +199,18 @@ jobs:
           cmake -S ggml -B ggml-tests @options
           cmake --build ggml-tests --config Release -j 4 --target test-backend-ops
       # CI has no GPU, so a change to the computation is checked on a Windows machine with one (skills/windows-check).
-      # The checks link ggml statically and are large, so they are kept only from a run started by hand with checks.
+      # The checks are staged beside speech.dll and ggml's DLLs in one folder so every executable finds its DLLs when
+      # downloaded, and kept only from a run started by hand with checks.
+      - name: Stage the checks
+        if: github.event_name == 'workflow_dispatch' && inputs.checks
+        run: |
+          New-Item -ItemType Directory checks-package
+          Copy-Item build/Release/*-check.exe, build/Release/*-timing.exe, build/Release/speech.dll, ggml-install/bin/ggml*.dll, ggml-tests/bin/Release/test-backend-ops.exe checks-package/
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch' && inputs.checks
         with:
           name: speech-checks-windows-x64-vulkan
-          path: |
-            build/Release/*-check.exe
-            build/Release/*-timing.exe
-            ggml-tests/bin/Release/test-backend-ops.exe
+          path: checks-package/
           retention-days: 7
 
   # Linux x64 twice: with Vulkan, for a GPU of any vendor, and for the CPU alone, which needs no Vulkan loader
@@ -279,6 +324,54 @@ jobs:
           name: speech-linux-x64-${{ matrix.backend }}
           path: ${{ env.ARCHIVE }}
 
+  # The WebAssembly build for browsers, on one thread and with threads, packed with the module, the page and the server
+  # that go beside it and speech.h into speech-<VERSION>-wasm.zip. emsdk at the commit of its tag pins the Emscripten it
+  # downloads, and its node runs the check.
+  wasm:
+    runs-on: ubuntu-22.04
+    env:
+      EMSDK_VERSION: 7.0.0
+      EMSDK_COMMIT: 1693ce7359fc9694f198694f902a2cc061239b86
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Install Emscripten
+        run: |
+          git clone --quiet https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          git -C "$RUNNER_TEMP/emsdk" checkout --quiet "$EMSDK_COMMIT"
+          "$RUNNER_TEMP/emsdk/emsdk" install "$EMSDK_VERSION"
+          "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSDK_VERSION"
+      - name: Build
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          emcmake cmake -B build-wasm -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-wasm -j 4
+          emcmake cmake -B build-wasm-threads -DCMAKE_BUILD_TYPE=Release -DSPEECH_WASM_THREADS=ON
+          cmake --build build-wasm-threads -j 4
+      - name: Package
+        run: |
+          archive="speech-$(cat VERSION)-wasm.zip"
+          mkdir package
+          cp build-wasm/libspeech.js build-wasm/libspeech.wasm build-wasm-threads/libspeech-threads.js \
+             build-wasm-threads/libspeech-threads.wasm build-wasm/speech.mjs build-wasm/wav.mjs build-wasm/worker.mjs \
+             build-wasm/page.mjs build-wasm/index.html build-wasm/serve.py include/speech.h package/
+          (cd package && zip -q "../$archive" *)
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      # The archive as a page serves it: in a headless Chrome the page opens cross-origin isolated, and both modules
+      # start and give the release.
+      - name: Check the archive
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          mkdir unpacked
+          unzip -q "$ARCHIVE" -d unpacked
+          ls -l unpacked
+          CHROME=$(command -v google-chrome) node checks/smoke/wasm_browser_smoke.mjs --started unpacked "$(cat VERSION)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: speech-wasm
+          path: ${{ env.ARCHIVE }}
+
   # install.sh as a user runs it, against the published releases, in home folders of the job's own: a first install of
   # an earlier release, an update to the latest that removes it, a run that finds it installed, a build of another
   # archive of the same version replaced, the line it adds to PATH once however often it runs, and an archive whose
@@ -360,7 +453,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos-metal, windows-vulkan, linux]
+    needs: [macos-metal, windows-vulkan, linux, wasm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -390,4 +483,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --generate-notes \
-            --notes "speech, speech.cpp's one executable (tts, asr, vad, voice, info, devices, models, pull, rm, quantize, update, serve and worker), and the shared library libspeech with its C API, speech.h, in one archive for each of macOS arm64 (Metal), Windows x64 (Vulkan) and Linux x64 (Vulkan, and the CPU alone; glibc 2.34 or later). The README lists the model families and where their converted weights are on Hugging Face."
+            --notes "speech, speech.cpp's one executable (tts, asr, vad, diarize, enhance, talk, serve, worker, models, pull, rm, info, voice, quantize, devices and update), and the shared library libspeech with its C API, speech.h, in one archive for each of macOS arm64 (Metal), Windows x64 (Vulkan or CPU) and Linux x64 (Vulkan, and the CPU alone; glibc 2.34 or later), and the library in WebAssembly for web pages, with Silero VAD, in speech-<version>-wasm.zip. The README lists the model families and where their converted weights are on Hugging Face."

@@ -21,7 +21,8 @@ struct Span {
  * to the next frame for a decoding that predicts no durations. With durations, a token that is a punctuation mark
  * spans nothing where the token before it ends (_refine_timestamps_tdt()), since TDT can emit a mark long after the
  * word it ends when silence follows. NeMo's beam search gives the step of its search where this gives the frame
- * (AlsdDecoder).
+ * (AlsdDecoder). A CTC decoding's spans are compute_ctc_timestamps()'s (ctc_decoding.py), which end each token where
+ * its run starts.
  */
 std::vector<Span> token_spans(const Decoding & decoding, const Detokenizer & detokenizer);
 

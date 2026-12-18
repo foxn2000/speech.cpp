@@ -104,7 +104,7 @@ Decoding AlsdDecoder::decode(const std::vector<float> & projected, ggml_backend_
                 const Hypothesis & h = *active[j];
                 const PredictionNetwork::Step step = prediction_.build(g, h.labels.back(), h.from ? h.from->state : prediction_.initial_state());
                 g.output(step.output);
-                for (auto * buffer : step.state) g.output(buffer);
+                g.output(step.state);
                 computed.emplace_back(j, step);
                 column = step.output;
             }
@@ -171,7 +171,11 @@ Decoding AlsdDecoder::decode(const std::vector<float> & projected, ggml_backend_
     }
 
     const Hypothesis & best = finished ? *finished : *beam_hyps.front();
-    return Decoding{std::vector<int32_t>(best.labels.begin() + 1, best.labels.end()), best.frames, {}, graphs};
+    Decoding d;
+    d.ids.assign(best.labels.begin() + 1, best.labels.end());
+    d.frames = best.frames;
+    d.graphs = graphs;
+    return d;
 }
 
 }  // namespace fastconformer

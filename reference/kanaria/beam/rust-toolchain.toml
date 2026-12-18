@@ -1,0 +1,3 @@
+[toolchain]
+# Parapper-ASR's own toolchain (its rust-toolchain.toml at the pinned commit).
+channel = "1.97.1"

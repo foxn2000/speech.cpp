@@ -5,8 +5,8 @@
 #include <memory>
 #include <string>
 
+#include "backend.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 #include "model-file.h"
 
 /**
@@ -29,6 +29,12 @@ int expert_layers_on_device(const ModelFile & m, int layers, uint64_t working, u
                             const std::function<bool(const std::string & name)> & loads);
 
 /**
+ * Throws an Error of the device, naming the type, where `backend` cannot multiply by the routed experts of the model file
+ * `m` whose names `held` accepts, as the file stores them, so that a load refuses such a device before it reads a tensor.
+ */
+void refuse_experts_device_cannot_compute(const ModelFile & m, ggml_backend_t backend, const std::function<bool(const std::string & name)> & held);
+
+/**
  * Where the routed experts of a mixture-of-experts model are: on a GPU, the experts of as many layers from the first as
  * its free memory holds beside the rest of the model, and the CPU's memory the others, which the CPU computes with the
  * load's threads; on the CPU, every expert.
@@ -38,7 +44,8 @@ public:
     /**
      * The placement of the experts of the `layers` layers of the model file `m`, read for its metadata alone, loaded on
      * `backend` with `threads` threads beside `working` bytes and the tensors `loads` accepts. Where the CPU computes the
-     * experts of some layers it says so as a warning, naming the model `model`.
+     * experts of some layers it says so as a warning, naming the model `model`. A GPU that cannot compute the experts it
+     * would hold throws an Error of the device.
      */
     ExpertPlacement(const ModelFile & m, int layers, uint64_t working, ggml_backend_t backend, int threads, const std::string & model,
                     const std::function<bool(const std::string & name)> & loads);
@@ -61,5 +68,5 @@ private:
     /** The layers that have experts, and those of them whose experts the GPU holds, where the CPU computes some. */
     int expert_layers_ = 0, held_expert_layers_ = 0;
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu_;
-    std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> pool_;
+    CpuThreadpool pool_;
 };

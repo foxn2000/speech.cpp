@@ -10,8 +10,29 @@
 
 namespace fastconformer {
 
-/** Each prediction network defines the sizes and layouts of its flat state buffers. */
-using PredictionState = std::vector<std::vector<float>>;
+/** The state of the prediction network's layers after a label, [PredictionLayers::state_size()] in their layout. */
+using PredictionState = std::vector<float>;
+
+/**
+ * The layers of a prediction network after its embedding, by fastconformer.decoder.prediction: one step takes the
+ * embedding of the last label and the state the labels before it left, and gives the output and the next state.
+ */
+class PredictionLayers {
+public:
+    virtual ~PredictionLayers() = default;
+
+    /** The floats of the state, which is zeros before the first label. */
+    virtual int64_t state_size() const = 0;
+
+    /** The output [hidden] for the embedding `x` [hidden] from `state` [state_size()], with the next state in `next`. */
+    virtual ggml_tensor * build(ggml_context * ctx, ggml_tensor * x, ggml_tensor * state, ggml_tensor ** next) const = 0;
+
+    /** The matrices a step multiplies by. */
+    virtual std::vector<std::string> matrices() const = 0;
+};
+
+/** The layers of fastconformer.decoder.prediction in the file `m`. */
+std::unique_ptr<PredictionLayers> make_prediction_layers(const ModelFile & m);
 
 /**
  * Whether the tensor `name` is one that a decoding reads: the prediction network's and the joint's, but for the joint's
@@ -20,36 +41,46 @@ using PredictionState = std::vector<std::vector<float>>;
 bool decoding_tensor(const std::string & name);
 
 /**
- * Whether every matrix a decoding multiplies by, the prediction network's layers and the joint's projection of the
+ * Whether every matrix a decoding multiplies by, the prediction network's layers' and the joint's projection of the
  * prediction and output layer, is quantized in the file `m`: Q8_0 or a K-quant rather than F16 or F32.
  */
 bool quantized_decoding(const ModelFile & m);
 
-/** fastconformer.decoder.prediction selects the label embedding and recurrent prediction network. */
+/**
+ * NeMo's RNNTDecoder (nemo/collections/asr/modules/rnnt.py) with the blank as the embedding's padding: an
+ * embedding of the tokens and the blank, whose blank row is zero, then the layers of make_prediction_layers(). One step
+ * takes the last label and the state and gives the last layer's output. The blank fed first is the start of the
+ * sequence.
+ */
 class PredictionNetwork {
 public:
-    virtual ~PredictionNetwork() = default;
+    explicit PredictionNetwork(const ModelFile & m);
 
-    /** A step carries one prediction and its next flat state buffers. */
+    /** The tensors of one step: the output [hidden] and the next state [state_size()]. */
     struct Step {
         ggml_tensor * output;
-        std::vector<ggml_tensor *> state;
+        ggml_tensor * state;
     };
 
-    /** The initial blank label receives a zero state. */
-    virtual PredictionState initial_state() const = 0;
+    /** The state before the first label: zeros, as NeMo's LSTM and fla's KDA layers start when they are given none. */
+    PredictionState initial_state() const { return PredictionState((size_t) layers_->state_size(), 0.0f); }
+
     Step build(Graph & g, int32_t label, const PredictionState & state) const;
 
-    /** Builds a step from reusable label and flat state inputs. */
-    virtual Step build(Graph & g, ggml_tensor * label, const std::vector<ggml_tensor *> & state) const = 0;
+    /** Builds a step from tensor inputs so that a decoder can reuse its graph for subsequent labels. */
+    Step build(Graph & g, ggml_tensor * label, ggml_tensor * state) const;
 
-    /** Reads the flat state buffers after the step's graph computes them. */
-    static PredictionState read_state(const Step & step);
-    virtual int hidden() const = 0;
+    /** The next state of a step that has been computed. */
+    static PredictionState read_state(const Step & step) { return Graph::read(step.state); }
+
+    int hidden() const { return hidden_; }
+    int64_t state_size() const { return layers_->state_size(); }
+
+private:
+    const ModelFile & m_;
+    std::unique_ptr<PredictionLayers> layers_;
+    int hidden_;
 };
-
-/** Makes the prediction network named by the model's layout. */
-std::unique_ptr<PredictionNetwork> make_prediction(const ModelFile & m);
 
 /**
  * NeMo's RNNTJoint: the encoder's frames and the prediction network's output each projected to the joint's width,

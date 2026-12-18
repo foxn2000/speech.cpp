@@ -13,7 +13,6 @@
 #include "args.h"
 #include "backend.h"
 #include "compare.h"
-#include "ggml-cpu.h"
 #include "sortformer-dumps.h"
 #include "sortformer/diarizer.h"
 #include "sortformer/layout.h"

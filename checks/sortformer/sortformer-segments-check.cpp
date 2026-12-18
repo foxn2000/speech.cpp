@@ -16,7 +16,6 @@
 
 #include "args.h"
 #include "backend.h"
-#include "ggml-cpu.h"
 #include "sortformer-dumps.h"
 #include "sortformer/diarizer.h"
 
@@ -92,7 +91,7 @@ int main(int argc, char ** argv) {
     }
     try {
         start_ggml();
-        ggml_backend_t backend = ggml_backend_cpu_init();
+        ggml_backend_t backend = init_backend("cpu");
         bool ok = true;
         {
             Diarizer diarizer(args[1], backend);

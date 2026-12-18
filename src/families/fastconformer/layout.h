@@ -5,9 +5,11 @@
 namespace fastconformer {
 
 /**
- * Layout 3 holds the FastConformer frontend, encoder, LSTM or KDA prediction network, joint, decoding settings and
- * SentencePiece vocabulary. Layouts 1 and 2 read with an LSTM and without byte fallback; layout 1's RNN-T also
- * receives reazonspeech-nemo-v2's greedy limit of 10 symbols per frame.
+ * Layout 7 of a FastConformer model file, which reference/fastconformer/convert.py writes: the frontend's window and
+ * filterbank, the silence heard around the audio, the subsampling, the conformer layers, the prediction network and
+ * the joint of a NeMo checkpoint with the settings of the decoding transcribe() runs, for RNN-T also the limit of
+ * greedy decoding, and the SentencePiece pieces, every key of fastconformer.* and speech.* that the family reads, and
+ * the tensors the keys call for. A file of an earlier layout is brought up to layout 7 as it is read.
  */
 extern const Layout layout;
 

@@ -92,7 +92,7 @@ ggml_tensor * AudioDecoder::layer(Graph & g, int l, ggml_tensor * hidden, ggml_t
 
     h = norm(x, "ffn_norm");
     h = ggml_mul(c, ggml_silu(c, mul_mat(c, m_.tensor(p + "ffn_gate"), h)), mul_mat(c, m_.tensor(p + "ffn_up"), h));
-    x = ggml_add(c, x, mul_mat(c, m_.tensor(p + "ffn_down"), h));
+    x = ggml_add(c, x, mul_mat_f32_activations(c, m_.tensor(p + "ffn_down"), h));
     return norm(x, "final_norm");
 }
 

@@ -2,33 +2,25 @@
 
 ## Context
 
-Nemotron 3.5 Transcribe writes text and no times. Its checkpoint holds a CTC head, its SentencePiece vocabulary and an
-`alignment_config` whose `parameters` hold tuned values (`speaker_logprob_weight` 0.6057, `max_word_frames` 19 and
-others). NVIDIA's vLLM plugin and NeMo Speech's `generate(generate_timestamps=True)` align a finished transcript with
-the audio by `MultiSpeakerSOTWordTimestampAligner` (NeMo Speech 040574f7): the head over the ASR encoder's frames in
-bfloat16, each `<spk:N>` tag's words as a stream matched to a column of the speaker branch, a banded search per
-stream, and the words' times refined by the speaker branch's 10 ms labels. Neither reads `alignment_config`: the plugin
-reads a top-level `ctc_timestamps.speaker_logprob_weight` the checkpoint lacks, and the encoder's own alignment options
-are empty, so both run the aligner's defaults.
+Nemotron 3.5 Transcribe writes text and no times. NVIDIA's vLLM plugin and NeMo Speech's
+`generate(generate_timestamps=True)` align a finished transcript with the audio by `MultiSpeakerSOTWordTimestampAligner`
+over the checkpoint's CTC head and the speaker branch's labels. The checkpoint also holds an `alignment_config` of
+tuned values (`speaker_logprob_weight` 0.6057, `max_word_frames` 19 and others), but neither path reads it: both run
+the aligner's defaults.
 
-The aligner gives words in transcripts with spaces, and the letters, marks and numbers of words in Japanese and Chinese.
-It raises, and the plugin returns no words, for a character its vocabulary cannot spell (鬱, 叱, full-width digits and
-letters), a stream with more tokens than frames, and a word its path skips. A stream whose speaker it finds no frames
-for, as a tag the speaker branch never hears, gets no path, and the plugin drops that stream's words and returns the
-rest with no error. Thai's units are pythainlp's `newmm` words, a dictionary segmentation.
+The aligner raises, and the plugin returns no words, for a character the head's vocabulary cannot spell (鬱, 叱,
+full-width digits and letters), a stream with more tokens than frames, and a word its path skips. A speaker stream it
+finds no frames for gets no path, and the plugin drops that stream's words in silence and returns the rest. Thai's
+units are pythainlp's dictionary segmentation, which speech.cpp does not run.
 
 ## Decision
 
-- **NeMo's alignment, every stage as it computes it, with the aligner's default settings**, which layout 2 holds under
-  `nemotron-transcribe.align.*` beside the checkpoint's tuned values, which nothing reads. A transcript is the text the
-  request returns, after the card's guardrail.
-- **A request that cannot be timed returns its text and no times, and says why**: NeMo's failures, a stream without a
-  path, whose words NeMo drops in silence, and Thai, whose segmentation this release does not run. Its text is the
-  recognition's all the same; the reason is a message, not a category.
-- **Times are those of the plugin's public result**, rounded to the millisecond, and tokens keep the order of the text,
+- speech.cpp computes NeMo's alignment, every stage as it computes it, with the aligner's default settings. A
+  transcript is the text the request returns, after the card's guardrail.
+- A request that cannot be timed returns its text and no times, with a message that says why: NeMo's failures, a stream
+  without a path, and Thai. The text is the recognition's all the same, so it is not an error.
+- Times are those of the plugin's public result, rounded to the millisecond, and tokens keep the order of the text,
   where the plugin sorts its words by time.
-- **The speaker branch's 10 ms probabilities give the labels**, from the windows the encoder already runs, so timing
-  costs the head and the search alone.
 
 The alternatives were turned down:
 
@@ -40,7 +32,4 @@ The alternatives were turned down:
 
 ## Consequences
 
-`nemotron-transcribe-alignment-check` compares every stage with NeMo's on dumps, the failures included. On the dumps of
-reference/nemotron-transcribe, the audio through this port's perception module, head and alignment times each of 2,573
-words as NeMo does on the CPU, and 10 move by a frame on an Apple M5's Metal (2026-10-29). A transcript with a character
-outside the head's vocabulary, which the model writes rarely in Japanese, has no times.
+A transcript with a character outside the head's vocabulary, which the model writes rarely in Japanese, has no times.

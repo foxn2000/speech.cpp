@@ -16,6 +16,7 @@
 #include "language.h"
 #include "resample.h"
 #include "speech.h"
+#include "utf8.h"
 
 // Requests: each value checked against the model's table as it is set, the whole request when it runs, its
 // cancellation from any thread, and its result.
@@ -47,7 +48,8 @@ bool neutral(speech_option option, const OptionValue & value) {
         case SPEECH_OPT_TIMESTAMPS:
         case SPEECH_OPT_SPEAKERS: return !std::get<bool>(value);
         case SPEECH_OPT_PROMPT:
-        case SPEECH_OPT_INSTRUCTIONS: return std::get<std::string>(value).empty();
+        case SPEECH_OPT_INSTRUCTIONS:
+        case SPEECH_OPT_KEYWORDS: return std::get<std::string>(value).empty();
         default: return false;
     }
 }
@@ -72,6 +74,9 @@ void check(const speech_request & request, speech_option option, speech_type typ
     }
     if (type == SPEECH_TYPE_FLOAT && !std::isfinite(std::get<double>(value))) {
         throw ApiError(SPEECH_ERROR_INVALID_ARGUMENT, std::string("the option ") + name + " is not a finite number", name);
+    }
+    if (type == SPEECH_TYPE_STRING && !decode_utf8(std::get<std::string>(value))) {
+        throw ApiError(SPEECH_ERROR_INVALID_ARGUMENT, std::string("the option ") + name + " is not UTF-8 text; give it in UTF-8", name);
     }
     const FileInfo & file = *request.model->file;
     const OptionSpec * spec = file.spec(option);
@@ -220,7 +225,22 @@ RequestValues take(speech_request * request, speech_task task) {
     if (task != SPEECH_TASK_SYNTHESIS && request->audio.empty()) {
         throw ApiError(SPEECH_ERROR_INVALID_ARGUMENT, "the request has no audio; set it with speech_request_set_audio()", "audio");
     }
-    return run_values(*request);
+    RequestValues values = run_values(*request);
+    if (task == SPEECH_TASK_SYNTHESIS && values.has(SPEECH_OPT_ORIGINAL_TEXT)) {
+        // A continuation takes its audio and the text of it together.
+        const bool text = !values.string(SPEECH_OPT_ORIGINAL_TEXT).empty(), audio = !request->audio.empty();
+        if (text && !audio) {
+            throw ApiError(SPEECH_ERROR_INVALID_ARGUMENT,
+                           "original_text is the text of the audio the speech continues; set that audio with speech_request_set_audio(), or leave "
+                           "original_text out",
+                           "audio");
+        }
+        if (audio && !text) {
+            throw ApiError(SPEECH_ERROR_INVALID_ARGUMENT, "the speech continues the request's audio; give its text as original_text",
+                           "original_text");
+        }
+    }
+    return values;
 }
 
 /**
@@ -321,14 +341,14 @@ speech_status speech_request_set_audio(speech_request * request, const float * s
     return guarded([&] {
         require(request, "request");
         const FileInfo & file = *request->model->file;
-        if (file.family->task == SPEECH_TASK_SYNTHESIS) {
-            throw ApiError(SPEECH_ERROR_UNSUPPORTED, file.identity.name + " speaks text and takes no audio; give it a text", "audio");
+        if (file.family->task == SPEECH_TASK_SYNTHESIS && !file.spec(SPEECH_OPT_ORIGINAL_TEXT)) {
+            throw ApiError(SPEECH_ERROR_UNSUPPORTED, file.identity.name + " speaks text and continues no audio; give it a text alone", "audio");
         }
         if (n_samples == 0) throw ApiError(SPEECH_ERROR_INVALID_ARGUMENT, "the audio has no samples; give at least one", "audio");
         require(samples, "samples", "audio");
         if (request->ran) throw ApiError(SPEECH_ERROR_INVALID_ARGUMENT, "the request has run; make a new one for the next");
         try {
-            Resampler(sample_rate, file.sample_rate);
+            Resampler(sample_rate, file.sample_rate ? file.sample_rate : sample_rate);
         } catch (const std::invalid_argument & e) {
             throw ApiError(SPEECH_ERROR_INVALID_ARGUMENT, e.what(), "audio");
         }
@@ -382,7 +402,10 @@ speech_status speech_synthesize(speech_request * request, speech_audio_callback 
         RequestRun run(*request, on_audio, user_data);
         std::lock_guard<std::mutex> lock(request->model->busy);
         spend(*request, run, [&] {
-            if (!run.stopped()) result->stop = request->model->engine->speak(*request->text, values, run);
+            if (run.stopped()) return;
+            const std::vector<float> preceding =
+                request->audio.empty() ? std::vector<float>() : Resampler(request->sample_rate, request->model->file->sample_rate)(request->audio);
+            result->stop = request->model->engine->speak(*request->text, preceding, values, run);
         });
         if (run.stopped()) result->stop = SPEECH_STOP_CANCELLED;
         result->samples = run.samples();
@@ -427,6 +450,25 @@ speech_status speech_diarize(speech_request * request) {
                 result.speakers.push_back(s.speaker);
             }
         });
+    });
+}
+
+speech_status speech_enhance(speech_request * request, speech_audio_callback on_audio, void * user_data) {
+    return guarded([&] {
+        if (!on_audio) throw ApiError(SPEECH_ERROR_INVALID_ARGUMENT, "on_audio is NULL; give a callback that takes the audio");
+        const RequestValues values = take(request, SPEECH_TASK_ENHANCEMENT);
+        auto result = std::make_unique<speech_result>();
+        result->task = SPEECH_TASK_ENHANCEMENT;
+        RequestRun run(*request, on_audio, user_data);
+        std::lock_guard<std::mutex> lock(request->model->busy);
+        spend(*request, run, [&] {
+            if (!run.stopped()) request->model->engine->enhance(request->audio, request->sample_rate, values, run);
+        });
+        if (run.stopped()) result->stop = SPEECH_STOP_CANCELLED;
+        result->samples = run.samples();
+        const speech_status status = result->stop == SPEECH_STOP_CANCELLED ? SPEECH_CANCELLED : SPEECH_OK;
+        request->result = std::move(result);
+        return status;
     });
 }
 

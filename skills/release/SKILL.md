@@ -6,14 +6,15 @@ description: Release a new version of speech.cpp. Covers the model files on Hugg
 # Releasing speech.cpp
 
 A release is the archives CI builds from a tag, and the model files the catalog in those archives names. The catalog
-is compiled into `speech`, so the files on Hugging Face are settled before the version is raised. Releases and tags are
-never deleted or moved: callers such as ASIST pin the archives by SHA-256.
+is compiled into `speech`, so the files on Hugging Face are settled before the version is raised. AGENTS.md's
+[Versions, releases and docs](../../AGENTS.md#versions-releases-and-docs) holds the rules that bind every step: files go
+to Hugging Face only with the user's approval, and releases and tags are never deleted or moved.
 
 ## 1. Before the release
 
 - Everything the release carries is on main, its CI green, and checked on Vulkan as well (windows-check).
 - The C API's minor version was raised once for this release by the first change that added to it; nothing raises it
-  again. A change an existing caller notices raises the major version, which is the shared library's SOVERSION.
+  again. The major version follows AGENTS.md's [C API](../../AGENTS.md#includespeechh-the-c-api) rule.
 
 ## 2. Model files (only when a file changes)
 
@@ -35,8 +36,8 @@ A file changes when its family's layout changes, a type is added, or a checkpoin
 The repositories: one for each upstream repository, named after it with `-GGUF`
 (`sakasegawa/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF` for `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`), holding one file per
 model and type, the codec inside it, under the name its converter gives it, the licenses of what it holds, and the
-`.json` beside each file. Lower-bit files
-go up only with their measured accuracy in the card, and never as the type a name fetches.
+`.json` beside each file. Lower-bit files go up only with their measured accuracy in the card. A name fetches a 4-bit
+type only for a model too large for Q8_0, as `drama-3` fetches Q4_K and `nemotron-3.5-transcribe` IQ4_NL.
 
 ## 3. The catalog
 
@@ -55,13 +56,14 @@ page's tables measured again for every type they list, not only the headline.
 
 | Figure | How |
 |---|---|
-| RTFx | seconds of audio over seconds of wall time, the median over the inputs |
+| RTFx | seconds of audio over seconds of wall time, the median over the inputs; higher is faster |
 | time to first audio | from a synthesis request to its first chunk: p50, p90 and p99 |
-| latency | from a recognition request to its result: p50, p90 and p99 |
+| latency | from a recognition or detection request to its result: p50, p90 and p99 |
 | the first request | the first request after loading, apart from the rest, which it would skew |
-| load time | cold, from a copy of the file that is not in the OS's file cache, and warm, loaded again |
+| load time | from loading the model to its first request being accepted: cold, from a copy of the file that is not in the OS's file cache, and warm, loaded again |
 | peak memory | the process's peak: "peak memory footprint" of `/usr/bin/time -l` on macOS |
 | VRAM | the GPU's memory in use, its peak above the start, on Windows (windows-check) |
+| Japanese accuracy | speech-bench's `--set asr-ja-bench`, scored by jacer: the CER (strict) and the CER accepting other spellings (flex), for every type a page lists |
 
 ### How
 
@@ -70,6 +72,12 @@ page's tables measured again for every type they list, not only the headline.
   first load takes clearly longer than loading it again.
 - Alternate the builds or runtimes compared (A B A B), three rounds or more, all on the same day with nothing else
   running, and report medians.
+- Compare builds made the same way. A local build of the same code ran FastConformer 15% slower on the M5 than the
+  release's archive (parakeet-tdt_ctc-0.6b-ja in Q8_0, RTFx 130 against 153, 2026-12-02), so a local build is measured
+  against the previous release built locally, and the speed the pages give comes from the archives.
+- asr-ja-bench is 23 hours of audio for each type, so its runs go to rented Linux machines with an NVIDIA GPU, which
+  build speech.cpp with Vulkan, several runs to a machine. Speed is not measured there. Copy each run's results home as
+  it ends: a machine and its disk can go away with the account's balance.
 - Compare with the official implementations, through speech-bench's adapters (MPS on macOS, CUDA on Windows), and
   with the other runtimes that run the model.
 - Write the environment with the numbers: the machine, its chip or GPU and memory, the OS and driver versions, the
@@ -92,14 +100,17 @@ request that changes how the page looks takes them again (docs skill), with its 
 
   ```sh
   node skills/release/scripts/page-screenshot.mjs build/speech docs/images/page qwen3-tts-0.6b qwen3-asr-0.6b silero-vad \
-      "Hello. It will be sunny in Tokyo tomorrow, with a high of twenty-four degrees." ryan 6368195046531003
+      "Hello. It will be sunny in Tokyo tomorrow, with a high of twenty-four degrees." ryan 4 \
+      --dialogue haru-4b --talk-seed 1
   ```
 
-  It starts `speech serve` with the three models on port 8080 and a headless Chrome in English, speaks the text with
-  the seed (`page-speak.png`), hands the speech to Transcribe and transcribes it (`page-transcribe.png`), and transcribes
-  a microphone that says the text a sentence at a time (`page-live.png`), taken while the first sentence is final and as
-  much of the next as possible is grey. Look at each image, the transcripts the script prints included, before committing
-  them; a model that samples can say the text badly with a seed that once read well, and another seed is the fix.
+  It starts `speech serve` with the four models on port 8080 and a headless Chrome in English, muted, speaks the text
+  with the seed (`page-speak.png`), hands the speech to Transcribe and transcribes it (`page-transcribe.png`),
+  transcribes a microphone that says the text a sentence at a time (`page-live.png`), taken while the first sentence is
+  final and as much of the next as possible is grey, and holds a conversation in which Haru speaks first while that
+  microphone speaks (`page-talk.png`), taken once Haru has said a few words. Look at each image, the transcripts the
+  script prints included, before committing them; a model that samples can say the text badly with a seed that once read
+  well, and another seed is the fix.
 
 ## 6. Tag and publish
 
@@ -114,10 +125,14 @@ the packaging steps of `.github/workflows/build.yml` and docs/install.md's Relea
 
 ## 7. Check what was published
 
-- `gh release view v<version>` lists the four archives and `SHA256SUMS`.
+- `gh release view v<version>` lists the five archives and `SHA256SUMS`.
 - The installer installs it: `curl -fsSL …/install.sh | sh` in a temporary `HOME` on macOS, and `install.ps1` on
   Windows with `LOCALAPPDATA` pointed at a temporary folder and `-NoModifyPath`; `speech --version` names the release.
 - `speech pull <name>` and one synthesis and one recognition by name work from the installed `speech`.
+- The browser's archive, `speech-<version>-wasm.zip`, downloaded and unpacked into a folder of its own, runs Silero
+  VAD as the installed `speech vad` does, without threads and with them:
+  `node checks/smoke/wasm_browser_smoke.mjs <installed speech> <folder> <silero-vad file> <audio.wav>...`, and again
+  with `--threads 4`.
 
 ## 8. After it
 

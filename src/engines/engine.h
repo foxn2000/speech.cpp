@@ -96,6 +96,8 @@ struct FamilyInfo {
     size_t max_text_tokens = 0;
     /** The most speakers a diarization model tells apart; 0 for a model of another task. */
     int speakers = 0;
+    /** The samples of a dialogue model's frame; 0 for a model of another task. */
+    int frame_samples = 0;
     std::vector<OptionSpec> options;
     /** What the file lacks of what the family takes, which a request is refused with by its own message. */
     std::vector<Lack> lacks;
@@ -204,10 +206,14 @@ public:
 
     virtual const std::vector<TimedText> & regions() const = 0;
 
-    /** A region begun and not given yet: its start in seconds, and whether it is certain to be given. */
+    /**
+     * A region begun and not given yet: its start in seconds, whether it is certain to be given, and, once its speech has
+     * stopped, the end it is given with unless speech starts again.
+     */
     struct Begun {
         double start;
         bool kept;
+        std::optional<double> ending;
     };
 
     /**
@@ -252,10 +258,44 @@ public:
 };
 
 /**
+ * An enhancement of mono audio that arrives a piece at a time, with a request's options, passing the enhanced audio to
+ * the sink it was started with once no later audio changes it; once the audio has ended, the samples passed are those
+ * enhance() passes for the whole audio.
+ */
+class EnhancementStream {
+public:
+    virtual ~EnhancementStream() = default;
+
+    /** Takes the next `n` samples at the rate the stream was started with; false once the sink has asked to stop. */
+    virtual bool push(const float * samples, size_t n) = 0;
+
+    /** Ends the audio and passes the rest; false as push() is. */
+    virtual bool end() = 0;
+};
+
+/** Where an enhancement passes its audio: false to stop. */
+using AudioSink = std::function<bool(const float * samples, size_t n)>;
+
+/**
+ * A conversation with a dialogue model, which takes the audio it hears a piece at a time at the model's rate and passes
+ * the model's frames to the sink it was started with, the first when it starts and one for each whole frame it hears.
+ */
+class DialogueStream {
+public:
+    virtual ~DialogueStream() = default;
+
+    /** Takes the next `n` samples at the model's rate; false once the sink has asked to stop. */
+    virtual bool push(const float * samples, size_t n) = 0;
+};
+
+/** Where a conversation passes each frame: its audio and its text; false to stop. */
+using DialogueSink = std::function<bool(const float * samples, size_t n, const std::string & text)>;
+
+/**
  * One loaded model of a family behind the C API, which has checked each value of a request against the family's table
  * and the request as a whole for what the table shows. A synthesis family overrides speak(), a recognition family
- * transcribe(), a detection family detect() and a diarization family diarize(); a family that takes voice files
- * overrides add_voice().
+ * transcribe(), a detection family detect(), a diarization family diarize() and an enhancement family enhance(); a
+ * family that takes voice files overrides add_voice().
  */
 class Engine {
 public:
@@ -263,9 +303,11 @@ public:
 
     /**
      * Speaks `text`, passing its audio to `run`, after checking what the family's rules ask of the request as a whole.
-     * Returns why the speech ended, unless `run` stopped it: complete, at max_seconds or at the model's limit.
+     * `preceding` is the audio the speech continues, mono at the model's sample rate, for a family that takes
+     * original_text, and empty otherwise. Returns why the speech ended, unless `run` stopped it: complete, at
+     * max_seconds or at the model's limit.
      */
-    virtual speech_stop speak(const std::string & text, const RequestValues & values, Run & run);
+    virtual speech_stop speak(const std::string & text, const std::vector<float> & preceding, const RequestValues & values, Run & run);
 
     /**
      * Recognizes mono samples at the model's sample rate, telling `run` how far it has come, after checking what the
@@ -300,6 +342,27 @@ public:
     virtual std::unique_ptr<DiarizationStream> start_diarization(const RequestValues & values);
 
     /**
+     * Enhances mono samples at `sample_rate`, the rate they were given at, passing the enhanced audio to `run` at the rate
+     * it enhances at, after checking what the family's rules ask of the request as a whole: the rate and the length the
+     * model takes, which are refused naming "audio".
+     */
+    virtual void enhance(const std::vector<float> & samples, int sample_rate, const RequestValues & values, Run & run);
+
+    /**
+     * An enhancement of audio at `sample_rate` that arrives a piece at a time, with the request's options, after checking
+     * what the family's rules ask of them and of the rate; its length is checked when it ends. It computes on the engine,
+     * which runs one of its calls at a time, and lives no longer.
+     */
+    virtual std::unique_ptr<EnhancementStream> start_enhancement(int sample_rate, const RequestValues & values, AudioSink sink);
+
+    /**
+     * A conversation with the request's options, after checking what the family's rules ask of them, which runs the prompt
+     * and passes the model's first frame to `sink` before it returns. It computes on the engine, which runs one of its
+     * calls at a time, and lives no longer.
+     */
+    virtual std::unique_ptr<DialogueStream> start_dialogue(const RequestValues & values, DialogueSink sink);
+
+    /**
      * Adds a voice from a voice file or a WAVE file under a name the C API has checked is new, and returns what the
      * model information says of it, or "" for nothing.
      */
@@ -325,9 +388,13 @@ void make_drama3_voice(const std::string & model_path, const VoiceRecipe & recip
 
 FamilyInfo describe_fastconformer(const std::shared_ptr<const ModelFile> & file);
 std::unique_ptr<Engine> load_fastconformer(const std::string & path, ggml_backend_t backend, int threads);
+FamilyInfo describe_kanaria(const std::shared_ptr<const ModelFile> & file);
+std::unique_ptr<Engine> load_kanaria(const std::string & path, ggml_backend_t backend, int threads);
 
 FamilyInfo describe_qwen3_asr(const std::shared_ptr<const ModelFile> & file);
 std::unique_ptr<Engine> load_qwen3_asr(const std::string & path, ggml_backend_t backend, int threads);
+FamilyInfo describe_cohere_transcribe(const std::shared_ptr<const ModelFile> & file);
+std::unique_ptr<Engine> load_cohere_transcribe(const std::string & path, ggml_backend_t backend, int threads);
 FamilyInfo describe_nemotron_transcribe(const std::shared_ptr<const ModelFile> & file);
 std::unique_ptr<Engine> load_nemotron_transcribe(const std::string & path, ggml_backend_t backend, int threads);
 
@@ -336,3 +403,10 @@ std::unique_ptr<Engine> load_silero_vad(const std::string & path, ggml_backend_t
 
 FamilyInfo describe_sortformer(const std::shared_ptr<const ModelFile> & file);
 std::unique_ptr<Engine> load_sortformer(const std::string & path, ggml_backend_t backend, int threads);
+
+FamilyInfo describe_semamba(const std::shared_ptr<const ModelFile> & file);
+std::unique_ptr<Engine> load_semamba(const std::string & path, ggml_backend_t backend, int threads);
+
+FamilyInfo describe_haru(const std::shared_ptr<const ModelFile> & file);
+std::unique_ptr<Engine> load_haru(const std::string & path, ggml_backend_t backend, int threads);
+void make_haru_voice(const std::string & model_path, const VoiceRecipe & recipe, const std::string & voice_path, ggml_backend_t backend);

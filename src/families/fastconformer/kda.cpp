@@ -6,83 +6,96 @@ namespace fastconformer {
 
 namespace {
 
-/** Each layer holds its memory, then its q, k and v convolution histories. */
-constexpr size_t kStatesPerLayer = 4;
-size_t memory_index(int layer) { return (size_t) layer * kStatesPerLayer; }
-size_t convolution_index(int layer, int channel) { return memory_index(layer) + 1 + channel; }
+ggml_tensor * layer_norm(ggml_context * ctx, const ModelFile & m, ggml_tensor * x, const std::string & name, float eps) {
+    return ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, eps), m.tensor(name + ".weight")), m.tensor(name + ".bias"));
+}
+
+/**
+ * fused_recurrent_kda()'s normalization of q and k: each head [rows of ne0] divided by the square root of its squares'
+ * sum plus `eps`, which ggml_l2_norm() would instead bound below by eps. It is x / sqrt(mean(x^2) + eps / n) /
+ * sqrt(n), two nodes where the sum, root and division take five: a step of the decoding is mostly the CPU's threads
+ * meeting at each node, or a GPU's dispatches.
+ */
+ggml_tensor * qk_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
+    const float n = (float) x->ne[0];
+    return ggml_scale(ctx, ggml_rms_norm(ctx, x, eps / n), 1.0f / std::sqrt(n));
+}
 
 }  // namespace
 
-Kda::Kda(const ModelFile & m)
-    : m_(m), layers_(m.count("fastconformer.decoder.prediction_layers")),
-      hidden_((int) m.tensor("pred.embed.weight")->ne[0]), heads_(m.size("fastconformer.decoder.kda.num_heads")),
-      dim_((int) m.tensor("pred.kda.0.q.weight")->ne[1] / heads_),
-      conv_((int) m.tensor("pred.kda.0.q_conv.weight")->ne[0]),
+KdaLayers::KdaLayers(const ModelFile & m)
+    : m_(m),
+      layers_((int) m.u32("fastconformer.decoder.prediction_layers")),
+      heads_(m.u32("fastconformer.decoder.kda.num_heads")),
+      head_dim_(m.width("pred.kda.0.o_norm.weight", 0)),
+      conv_size_(m.width("pred.kda.0.q_conv.weight", 0)),
       norm_eps_(m.f32("fastconformer.decoder.kda.norm_eps")),
       gate_norm_eps_(m.f32("fastconformer.decoder.kda.gate_norm_eps")),
-      qk_norm_eps_(m.f32("fastconformer.decoder.kda.qk_norm_eps")) {}
+      qk_norm_eps_(m.f32("fastconformer.decoder.kda.qk_norm_eps")),
+      final_norm_(m.boolean("fastconformer.decoder.kda.final_norm")) {}
 
-PredictionState Kda::initial_state() const {
-    PredictionState state((size_t) layers_ * kStatesPerLayer);
-    for (int l = 0; l < layers_; l++) {
-        state[memory_index(l)].assign((size_t) heads_ * dim_ * dim_, 0.0f);
-        for (int i = 0; i < (int) kStatesPerLayer - 1; i++) {
-            state[convolution_index(l, i)].assign((size_t) heads_ * dim_ * (conv_ - 1), 0.0f);
-        }
-    }
-    return state;
-}
-
-ggml_tensor * Kda::norm(ggml_context * ctx, ggml_tensor * x, const std::string & name) const {
-    return ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, norm_eps_), m_.tensor(name + ".weight")), m_.tensor(name + ".bias"));
-}
-
-PredictionNetwork::Step Kda::build(Graph & g, ggml_tensor * label, const std::vector<ggml_tensor *> & state) const {
-    ggml_context * ctx = g.ctx();
-    const int channels = heads_ * dim_;
-    ggml_tensor * x = ggml_get_rows(ctx, m_.tensor("pred.embed.weight"), label);
-    Step step{};
-    step.state.resize((size_t) layers_ * kStatesPerLayer);
+ggml_tensor * KdaLayers::build(ggml_context * ctx, ggml_tensor * x, ggml_tensor * state, ggml_tensor ** next) const {
+    const int64_t d = head_dim_, h = heads_, width = h * d, past = conv_size_ - 1;
+    const size_t f = sizeof(float);
+    // Each part of the next state is written into its place, in the order of the layout: a chain of concatenations
+    // would copy all that comes before each part again, and ggml's CPU concatenates a row on one thread, element by
+    // element.
+    ggml_tensor * out = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, state_size());
+    size_t written = 0;
+    auto keep = [&](ggml_tensor * t) {
+        out = ggml_nelements(t) == t->ne[0] ? ggml_set_1d_inplace(ctx, out, t, written) : ggml_set_2d_inplace(ctx, out, t, (size_t) t->ne[0] * f, written);
+        written += (size_t) ggml_nelements(t) * f;
+    };
     for (int l = 0; l < layers_; l++) {
         const std::string p = "pred.kda." + std::to_string(l) + ".";
-        ggml_tensor * h = norm(ctx, x, p + "norm");
-        auto project = [&](ggml_tensor * in, const std::string & name) {
-            return mul_mat(ctx, m_.tensor(p + name + ".weight"), in);
-        };
-        auto convolve = [&](const std::string & name, int i) {
-            ggml_tensor * projected = ggml_reshape_2d(ctx, project(h, name), 1, channels);
-            ggml_tensor * history = ggml_reshape_2d(ctx, state[convolution_index(l, i)], conv_ - 1, channels);
-            ggml_tensor * window = ggml_concat(ctx, history, projected, 0);
-            // The cache is oldest first, and each channel keeps only the W-1 inputs the next step needs.
-            step.state[convolution_index(l, i)] = ggml_cont(ctx, ggml_view_2d(ctx, window, conv_ - 1, channels, window->nb[1], sizeof(float)));
-            return ggml_reshape_2d(ctx, ggml_silu(ctx, ggml_ssm_conv(ctx, window, m_.tensor(p + name + "_conv.weight"))), dim_, heads_);
-        };
-        ggml_tensor * q = convolve("q", 0);
-        ggml_tensor * k = convolve("k", 1);
-        ggml_tensor * v = convolve("v", 2);
-        // FLA adds epsilon to the squared L2 norm; ggml_l2_norm instead clamps the norm.
-        auto l2_norm = [&](ggml_tensor * t) {
-            return ggml_scale(ctx, ggml_rms_norm(ctx, t, qk_norm_eps_ / dim_), 1.0f / std::sqrt((float) dim_));
-        };
-        q = l2_norm(q);
-        k = l2_norm(k);
-        ggml_tensor * decay = ggml_add(ctx, project(project(h, "f_down"), "f_up"), m_.tensor(p + "dt_bias"));
-        decay = ggml_reshape_2d(ctx, ggml_softplus(ctx, decay), dim_, heads_);
-        ggml_tensor * a = ggml_reshape_2d(ctx, ggml_scale(ctx, ggml_exp(ctx, m_.tensor(p + "a_log")), -1.0f), 1, heads_);
-        decay = ggml_mul(ctx, decay, a);
-        ggml_tensor * beta = ggml_reshape_2d(ctx, ggml_sigmoid(ctx, project(h, "beta")), 1, heads_);
-        ggml_tensor * memory = ggml_reshape_3d(ctx, state[memory_index(l)], dim_, dim_, heads_);
-        // ggml_gated_delta_net returns [output (dim*heads) | next memory] in one tensor.
-        ggml_tensor * recurrent = ggml_gated_delta_net(ctx, q, k, v, decay, beta, memory, 1);
-        ggml_tensor * out = ggml_view_2d(ctx, recurrent, dim_, heads_, dim_ * sizeof(float), 0);
-        step.state[memory_index(l)] = ggml_view_1d(ctx, recurrent, (int64_t) dim_ * dim_ * heads_, channels * sizeof(float));
-        ggml_tensor * gate = ggml_add(ctx, project(project(h, "g_down"), "g_up"), m_.tensor(p + "g_up.bias"));
-        out = ggml_mul(ctx, ggml_rms_norm(ctx, out, gate_norm_eps_), m_.tensor(p + "out_norm.weight"));
-        out = ggml_mul(ctx, out, ggml_reshape_2d(ctx, ggml_sigmoid(ctx, gate), dim_, heads_));
-        x = ggml_add(ctx, x, project(ggml_reshape_1d(ctx, out, channels), "out"));
+        const size_t base = (size_t) (l * layer_state()) * f;
+        ggml_tensor * normed = layer_norm(ctx, m_, x, p + "norm", norm_eps_);
+        auto weight = [&](const std::string & name) { return m_.tensor(p + name); };
+
+        // Each convolution takes its projection after the inputs before it, [conv_size, width], whose last
+        // conv_size - 1 are the next state's.
+        ggml_tensor * windows[3];
+        ggml_tensor * convolved[3];
+        const char * names[3] = {"q", "k", "v"};
+        for (int i = 0; i < 3; i++) {
+            ggml_tensor * before = ggml_view_2d(ctx, state, past, width, (size_t) past * f, base + (size_t) (width * d + i * past * width) * f);
+            ggml_tensor * projected = mul_mat(ctx, weight(std::string(names[i]) + ".weight"), normed);
+            windows[i] = ggml_concat(ctx, before, ggml_reshape_2d(ctx, projected, 1, width), 0);
+            convolved[i] = ggml_silu(ctx, ggml_ssm_conv(ctx, ggml_reshape_3d(ctx, windows[i], conv_size_, width, 1), weight(std::string(names[i]) + "_conv.weight")));
+        }
+        ggml_tensor * q = qk_norm(ctx, ggml_reshape_2d(ctx, convolved[0], d, h), qk_norm_eps_);
+        ggml_tensor * k = qk_norm(ctx, ggml_reshape_2d(ctx, convolved[1], d, h), qk_norm_eps_);
+        ggml_tensor * v = ggml_reshape_2d(ctx, convolved[2], d, h);
+
+        ggml_tensor * gate = mul_mat(ctx, weight("f_b.weight"), mul_mat(ctx, weight("f_a.weight"), normed));
+        gate = ggml_softplus(ctx, ggml_add(ctx, ggml_reshape_2d(ctx, gate, d, h), ggml_reshape_2d(ctx, weight("dt_bias"), d, h)));
+        gate = ggml_mul(ctx, gate, ggml_neg(ctx, ggml_exp(ctx, ggml_reshape_2d(ctx, weight("a_log"), 1, h))));
+        ggml_tensor * beta = ggml_sigmoid(ctx, ggml_reshape_2d(ctx, mul_mat(ctx, weight("b.weight"), normed), 1, h));
+        ggml_tensor * recurrent = ggml_view_4d(ctx, state, d, d, h, 1, d * f, d * d * f, width * d * f, base);
+        ggml_tensor * attended =
+            ggml_gated_delta_net(ctx, ggml_reshape_4d(ctx, q, d, h, 1, 1), ggml_reshape_4d(ctx, k, d, h, 1, 1), ggml_reshape_4d(ctx, v, d, h, 1, 1),
+                                 ggml_reshape_4d(ctx, gate, d, h, 1, 1), ggml_reshape_4d(ctx, beta, 1, h, 1, 1), recurrent, 1);
+        // The result holds the output of the heads, [head_dim, heads], then the next recurrent state.
+        keep(ggml_view_1d(ctx, attended, width * d, (size_t) width * f));
+        for (ggml_tensor * w : windows) keep(ggml_view_2d(ctx, w, past, width, w->nb[1], f));
+
+        ggml_tensor * o = ggml_rms_norm(ctx, ggml_view_2d(ctx, attended, d, h, d * f, 0), gate_norm_eps_);
+        ggml_tensor * output_gate = ggml_add(ctx, mul_mat(ctx, weight("g_b.weight"), mul_mat(ctx, weight("g_a.weight"), normed)), weight("g_b.bias"));
+        o = ggml_mul(ctx, ggml_mul(ctx, o, weight("o_norm.weight")), ggml_sigmoid(ctx, ggml_reshape_2d(ctx, output_gate, d, h)));
+        x = ggml_add(ctx, x, mul_mat(ctx, weight("o.weight"), ggml_reshape_1d(ctx, o, width)));
     }
-    step.output = norm(ctx, x, "pred.norm");
-    return step;
+    *next = out;
+    return final_norm_ ? layer_norm(ctx, m_, x, "pred.norm", norm_eps_) : x;
+}
+
+std::vector<std::string> KdaLayers::matrices() const {
+    std::vector<std::string> names;
+    for (int l = 0; l < layers_; l++) {
+        for (const char * part : {"q", "k", "v", "f_a", "f_b", "b", "g_a", "g_b", "o"}) {
+            names.push_back("pred.kda." + std::to_string(l) + "." + part + ".weight");
+        }
+    }
+    return names;
 }
 
 }  // namespace fastconformer

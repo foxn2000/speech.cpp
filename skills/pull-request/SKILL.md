@@ -5,27 +5,25 @@ description: Take a change to speech.cpp from a branch to main. Covers the workt
 
 # From a branch to main
 
-Every change reaches main through a pull request; nobody commits on main. A pull request is one coherent unit, and
-may be large: a model's options, a feature with its page and docs, a set of fixes in one area.
+AGENTS.md's [Pull requests](../../AGENTS.md#pull-requests) holds the rules: no commit on main, one coherent unit per
+pull request, the form of a commit message, who merges, and small fixes found on the way. A unit may be large: a
+model's options, a feature with its page and docs, a set of fixes in one area. This skill holds the steps.
 
 ## 1. Start
 
 - Work in a worktree of its own, on a branch from `origin/main`:
   `git worktree add -b <branch> ../speech.cpp-wt/<name> origin/main`. Link the shared `models/` folder and, if the
   change runs dumps, `reference/<family>/out` and `.venv`; never commit the links.
-- Read the ADRs whose names cover the behaviour you change before changing it.
+- Read the records that cover the behaviour you change, as AGENTS.md's [Decisions](../../AGENTS.md#decisions) says.
 
 ## 2. Check and commit
 
-- Build and run the checks the change touches; AGENTS.md's Workflow names them (stage checks through `checks/run.py`,
-  `speech-api-check`, the smoke scripts with a model of each family). A defect fix comes with a check that fails before
-  it.
-- A defect or a small fix found on the way goes into this pull request when it touches the same place, or into a small
-  pull request of its own; it is not left for later.
+- Build and run the checks the change touches, as AGENTS.md's [Build and check](../../AGENTS.md#build-and-check) table
+  names them. A defect fix comes with a check that fails before it.
 - A rebase onto `origin/main` that changes no file a check reads does not call for running that check again; a long
   check runs again only when what it reads moved.
-- Commit as each part works. The message is one English sentence in the imperative without a prefix, then what
-  changed and why, then the checks run and what they gave ("Checked: …"), as earlier commits write them.
+- Commit as each part works. After the one-sentence title, the body says what changed and why, then the checks run
+  and what they gave ("Checked: …"), as earlier commits write them.
 - A decision the code cannot show gets a record in `docs/adr/` in the same pull request (adr skill).
 
 ## 3. Open the pull request
@@ -60,7 +58,7 @@ the pull request.
 `git worktree remove --force <path>`, `git branch -D <branch>`, and confirm with `git worktree list`. Remove temporary
 branches pushed for CI runs (`git push origin --delete <branch>`).
 
-## Stacked pull requests
+## 7. Stacked pull requests
 
 - A pull request may build on another's branch when it needs that change: open it with `--base <that branch>` and say
   in its body which pull request it builds on.
@@ -75,7 +73,7 @@ branches pushed for CI runs (`git push origin --delete <branch>`).
   `--force-with-lease`. Whenever a branch is rebased, rebase every branch stacked on it the same way, onto its new tip
   from the base noted for it, so that no merged commit is replayed.
 
-## A subagent's branch
+## 8. A subagent's branch
 
 A subagent commits on its own branch and never pushes or merges; the coordinator pushes. Read its report, then its diff
 yourself (`git diff origin/main...<branch>`), and check that the diff is what the report says before you push it. Send

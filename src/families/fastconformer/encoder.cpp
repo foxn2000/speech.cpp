@@ -4,15 +4,31 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <stdexcept>
 
 #include "error.h"
 
 namespace fastconformer {
 
 /*
- * Activations are [channels, frames] (ne0 = channels). The subsampling runs on [mels, frames, channels], the
- * layout of ggml's 2D convolutions, whose width is the mel axis and height the time axis.
+ * Activations are [channels, frames] (ne0 = channels). The subsampling runs on [channels, mels, frames], channels
+ * fastest as well, an image whose width is the mel axis and height the time axis.
  */
+
+namespace {
+
+/**
+ * The depthwise convolution of `x` [channels, width, height] by `kernel` [kw, kh, 1, channels], [channels, width',
+ * height']: ggml_conv_2d_dw_direct() on the channel-fastest layout, which its result keeps, with the kernel's taps
+ * channel-fastest as well, as the CPU asserts and Vulkan's shader reads them without looking at the strides.
+ */
+ggml_tensor * depthwise(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kernel, int stride, int pad_w, int pad_h) {
+    kernel = ggml_permute(ctx, ggml_cont(ctx, ggml_permute(ctx, kernel, 2, 3, 1, 0)), 3, 2, 0, 1);
+    ggml_tensor * y = ggml_conv_2d_dw_direct(ctx, kernel, ggml_permute(ctx, x, 2, 0, 1, 3), stride, stride, pad_w, pad_h, 1, 1);
+    return ggml_permute(ctx, y, 1, 2, 0, 3);
+}
+
+}  // namespace
 
 struct Encoder::Positions {
     std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
@@ -40,6 +56,23 @@ struct Encoder::Positions {
     }
 };
 
+EncoderCaches::EncoderCaches(int layers, int d_model, int attention, int convolution, ggml_backend_t backend) {
+    context_.reset(ggml_init({ggml_tensor_overhead() * (size_t) (2 * layers), nullptr, true}));
+    if (!context_) throw Error(Fault::OutOfMemory, "cannot create the context of the encoder's caches");
+    for (int l = 0; l < layers; l++) {
+        attention_.push_back(ggml_new_tensor_2d(context_.get(), GGML_TYPE_F32, d_model, attention));
+        convolution_.push_back(ggml_new_tensor_2d(context_.get(), GGML_TYPE_F32, d_model, convolution));
+    }
+    buffer_.reset(ggml_backend_alloc_ctx_tensors(context_.get(), backend));
+    if (!buffer_) throw Error(Fault::OutOfMemory, "cannot allocate the encoder's caches");
+    reset();
+}
+
+void EncoderCaches::reset() {
+    ggml_backend_buffer_clear(buffer_.get(), 0);
+    valid = 0;
+}
+
 Encoder::~Encoder() = default;
 
 Encoder::Encoder(const ModelFile & m, ggml_backend_t backend)
@@ -53,11 +86,21 @@ Encoder::Encoder(const ModelFile & m, ggml_backend_t backend)
       pos_base_(m.f32("fastconformer.encoder.pos_base")),
       xscale_(m.f32("fastconformer.encoder.xscale")),
       ff_factor_(m.f32("fastconformer.encoder.ff_factor")),
-      use_bias_(m.boolean("fastconformer.encoder.use_bias")) {
-    local_ = m.one_of("fastconformer.encoder.attention", {"rel_pos", "rel_pos_local_attn"}) == "rel_pos_local_attn";
+      use_bias_(m.boolean("fastconformer.encoder.use_bias")),
+      causal_subsampling_(m.boolean("fastconformer.encoder.causal_subsampling")),
+      conv_layer_norm_(m.str("fastconformer.encoder.conv_norm") == "layer_norm") {
+    conv_before_ = m.i32_array("fastconformer.encoder.conv_context")[0];
+    const std::string attention = m.one_of("fastconformer.encoder.attention", {"rel_pos", "rel_pos_local_attn", "rel_pos_chunked"});
+    local_ = attention == "rel_pos_local_attn";
+    chunked_ = attention == "rel_pos_chunked";
     if (local_) {
         context_ = (int) m.u32("fastconformer.encoder.attention_context");
         global_tokens_ = (int) m.u32("fastconformer.encoder.global_tokens");
+    }
+    if (chunked_) {
+        context_ = (int) m.u32("fastconformer.encoder.attention_context");
+        pre_encode_frames_ = (int) m.u32("fastconformer.streaming.pre_encode_frames");
+        drop_frames_ = (int) m.u32("fastconformer.streaming.drop_frames");
     }
     // Global attention can reuse the same central positions across input lengths. Bound the retained projections
     // to 32 MiB; longer inputs compute their positions in the utterance graph. Local attention has a fixed span.
@@ -68,8 +111,36 @@ Encoder::Encoder(const ModelFile & m, ggml_backend_t backend)
 }
 
 int64_t Encoder::subsampled_frames(int64_t frames) const {
-    for (int i = 0; i < sub_layers_; i++) frames = (frames - 1) / 2 + 1;
+    // A convolution of width 3 and stride 2 padded by 1 on either side, or by 2 before and 1 after when it is causal.
+    for (int i = 0; i < sub_layers_; i++) frames = causal_subsampling_ ? frames / 2 + 1 : (frames - 1) / 2 + 1;
     return frames;
+}
+
+std::vector<ChunkInput> Encoder::chunks(int64_t frames, int chunk_frames) const {
+    const int64_t factor = subsampling_factor();
+    std::vector<ChunkInput> out;
+    for (int64_t at = 0; at < frames;) {
+        const bool first = at == 0;
+        const int64_t fresh = std::min<int64_t>(first ? 1 + factor * (chunk_frames - 1) : factor * chunk_frames, frames - at);
+        if (!first && fresh < factor) break;
+        out.push_back({at, first ? 0 : pre_encode_frames_, fresh, first ? 0 : drop_frames_});
+        at += fresh;
+    }
+    return out;
+}
+
+std::unique_ptr<EncoderCaches> Encoder::caches() const {
+    return std::make_unique<EncoderCaches>(layers_, d_model_, context_, conv_before_, backend_);
+}
+
+ggml_tensor * Encoder::prompt(ggml_context * ctx, ggml_tensor * x, int prompt) const {
+    // prompt_kernel over each frame with the one-hot prompt after it (EncDecRNNTBPEModelWithPrompt._apply_prompt_to_encoded()
+    // in nemo/collections/asr/models/rnnt_bpe_models_prompt.py): the first Linear's product with the one-hot is the
+    // prompt's row of prompt.up.prompts.
+    ggml_tensor * prompts = m_.tensor("prompt.up.prompts");
+    ggml_tensor * row = ggml_view_1d(ctx, prompts, prompts->ne[0], (size_t) prompt * prompts->nb[1]);
+    ggml_tensor * h = ggml_relu(ctx, ggml_add(ctx, ggml_add(ctx, mul_mat(ctx, m_.tensor("prompt.up.weight"), x), m_.tensor("prompt.up.bias")), row));
+    return ggml_add(ctx, mul_mat(ctx, m_.tensor("prompt.down.weight"), h), m_.tensor("prompt.down.bias"));
 }
 
 ggml_tensor * Encoder::linear(ggml_context * ctx, ggml_tensor * x, const std::string & name, bool bias) const {
@@ -83,27 +154,30 @@ ggml_tensor * Encoder::layer_norm(ggml_context * ctx, ggml_tensor * x, const std
 
 ggml_tensor * Encoder::subsample(Graph & g, const std::vector<float> & features, int64_t frames) const {
     ggml_context * ctx = g.ctx();
-    auto channel_bias = [&](ggml_tensor * x, const std::string & name) {
-        ggml_tensor * b = m_.tensor(name);
-        return ggml_add(ctx, x, ggml_reshape_3d(ctx, b, 1, 1, ggml_nelements(b)));
-    };
     // ConvSubsampling "dw_striding" (nemo/collections/asr/parts/submodules/subsampling.py): a 3x3 convolution of
-    // stride 2, then (depthwise 3x3 of stride 2, pointwise) for each further halving, each followed by a ReLU.
-    ggml_tensor * x = g.input(features, mels_, frames);
-    x = ggml_conv_2d_direct(ctx, m_.tensor("sub.conv.0.weight"), x, 2, 2, 1, 1, 1, 1);
-    x = ggml_relu(ctx, channel_bias(x, "sub.conv.0.bias"));
+    // stride 2, then (depthwise 3x3 of stride 2, pointwise) for each further halving, each followed by a ReLU. The
+    // first convolution, of one input channel, is the product of its kernel [9, channels] with the input's im2col [9,
+    // positions], channel-fastest: ggml_conv_2d_direct() took 18.9 ms of a 112.6 ms encoder on 25.5 s on Metal, and the
+    // copies between it and the pointwise convolutions' layout 7 ms more (Apple M5, Haas-ja-v1.0 in Q8_0, 2026-10-31).
+    // CausalConv2D (parts/submodules/causal_convs.py) pads both axes by the width less one before and the stride less one
+    // after rather than by 1 on either side.
+    ggml_tensor * w0 = m_.tensor("sub.conv.0.weight");
+    const int before = (int) w0->ne[0] - 1, after = 1, pad = causal_subsampling_ ? 0 : 1;
+    ggml_tensor * in = g.input(features, mels_, frames);
+    if (causal_subsampling_) in = ggml_pad_ext(ctx, in, before, after, before, after, 0, 0, 0, 0);
+    ggml_tensor * cols = ggml_im2col(ctx, w0, in, 2, 2, pad, pad, 1, 1, true, GGML_TYPE_F32);
+    const int64_t c = w0->ne[3];
+    ggml_tensor * x = mul_mat(ctx, ggml_reshape_2d(ctx, w0, w0->ne[0] * w0->ne[1], c), ggml_reshape_2d(ctx, cols, cols->ne[0], cols->ne[1] * cols->ne[2]));
+    x = ggml_reshape_3d(ctx, ggml_relu(ctx, ggml_add(ctx, x, m_.tensor("sub.conv.0.bias"))), c, cols->ne[1], cols->ne[2]);
     for (int i = 1; i < sub_layers_; i++) {
         const std::string p = "sub.conv." + std::to_string(i);
-        x = channel_bias(ggml_conv_2d_dw_direct(ctx, m_.tensor(p + ".dw.weight"), x, 2, 2, 1, 1, 1, 1), p + ".dw.bias");
-        const int64_t w = x->ne[0], h = x->ne[1], c = x->ne[2];
-        // [mels, frames, channels] to [channels, mels * frames] for the pointwise convolution.
-        x = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3)), c, w * h);
-        x = ggml_relu(ctx, linear(ctx, x, p + ".pw", true));
-        x = ggml_reshape_3d(ctx, x, c, w, h);
-        if (i + 1 < sub_layers_) x = ggml_cont(ctx, ggml_permute(ctx, x, 2, 0, 1, 3));
+        if (causal_subsampling_) x = ggml_pad_ext(ctx, x, 0, 0, before, after, before, after, 0, 0);
+        x = ggml_add(ctx, depthwise(ctx, x, m_.tensor(p + ".dw.weight"), 2, pad, pad), m_.tensor(p + ".dw.bias"));
+        const int64_t w = x->ne[1], h = x->ne[2];
+        x = ggml_reshape_3d(ctx, ggml_relu(ctx, linear(ctx, ggml_reshape_2d(ctx, x, c, w * h), p + ".pw", true)), c, w, h);
     }
     // ConvSubsampling.forward() flattens (channels, mels) with the mel axis fastest.
-    const int64_t c = x->ne[0], w = x->ne[1], h = x->ne[2];
+    const int64_t w = x->ne[1], h = x->ne[2];
     x = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3)), w * c, h);
     return linear(ctx, x, "sub.out", true);
 }
@@ -164,9 +238,9 @@ Encoder::AttentionInputs Encoder::attention_inputs(Graph & g, int64_t t) const {
  *     scores = ((q + u) k^T + rel_shift((q + v) p^T)) / sqrt(d_k)
  *
  * where p is linear_pos of the encodings of the relative positions T - 1 down to -(T - 1). rel_shift() pads a
- * zero column on the left, reads the [T, 2T] result as [2T, T] and drops its first row; in the padded rows' flat
- * order, element (i, j) of the result is element T + i (2T - 1) + j, so it is a strided view. The zero column is
- * concatenated, since Metal's ggml_pad_ext() pads on the right only.
+ * zero column on the left, reads the [T, 2T] result as [2T, T] and drops its first row; element (i, j) of the result
+ * is then element T - 1 - i + j of row i of (q + v) p^T, which never reaches the zero column: element
+ * i (2T - 2) + j + T - 1 of [T, 2T - 1], a view whose rows step by 2T - 2.
  */
 ggml_tensor * Encoder::attention(Graph & g, ggml_tensor * x, const AttentionInputs & in, const std::string & name) const {
     ggml_context * ctx = g.ctx();
@@ -193,9 +267,8 @@ ggml_tensor * Encoder::attention(Graph & g, ggml_tensor * x, const AttentionInpu
 
     ggml_tensor * ac = mul_mat(ctx, heads(k, t), qu);
     ggml_tensor * bd = mul_mat(ctx, p, qv);
-    bd = ggml_concat(ctx, g.input(std::vector<float>((size_t) (t * heads_), 0.0f), 1, t, heads_), bd, 0);
-    bd = ggml_view_3d(ctx, bd, t, t, heads_, (size_t) (2 * t - 1) * sizeof(float), bd->nb[2], (size_t) t * sizeof(float));
-    ggml_tensor * scores = ggml_add(ctx, ac, ggml_cont(ctx, bd));
+    bd = ggml_view_3d(ctx, bd, t, t, heads_, (size_t) (2 * t - 2) * sizeof(float), bd->nb[2], (size_t) (t - 1) * sizeof(float));
+    ggml_tensor * scores = ggml_add(ctx, ac, bd);
     ggml_tensor * weights = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f / std::sqrt((float) dk), 0.0f);
 
     // [d_k, heads, T] to [T, d_k, heads], so that the product contracts over the keys.
@@ -284,45 +357,126 @@ ggml_tensor * Encoder::local_attention(Graph & g, ggml_tensor * q, ggml_tensor *
 }
 
 /**
- * ConformerConvolution.forward() (nemo/collections/asr/parts/submodules/conformer_modules.py): pointwise to twice
- * the channels, GLU, a depthwise convolution over time with symmetric zero padding, batch norm (folded into the
- * depthwise convolution by the converter), Swish and pointwise back. The depthwise convolution runs as
- * ggml_ssm_conv(), which takes time as the fastest axis and slides the kernel over its input without padding, so
- * the zeros are concatenated on both sides.
+ * RelPositionMultiHeadAttention.forward() on a chunk of t frames whose keys and values are the layer's cache, its last
+ * inputs after the layer norm, followed by the chunk's own (MultiHeadAttention.update_cache()). NeMo pads the cache to
+ * the whole left context and masks the rows before the first frame; the keys here are the rows the stream has filled,
+ * L of them with the chunk's, which every query sees: the left context holds whole chunks, so that chunked_limited's
+ * mask leaves every row of the cache and of the chunk. The scores' positional term is that of the distance from query
+ * i, key L - t + i, to key j, L - t + i - j, from L - 1 down to -(t - 1): element t - 1 - i + j of row i of
+ * (q + v) p^T over those L + t - 1 positions, a view whose rows step by L + t - 2 as in rel_shift().
  */
-ggml_tensor * Encoder::convolution(Graph & g, ggml_tensor * x, const std::string & name) const {
+ggml_tensor * Encoder::chunk_attention(Graph & g, ggml_tensor * x, const AttentionInputs & in, EncoderCaches & caches, int layer) const {
     ggml_context * ctx = g.ctx();
-    const int64_t t = x->ne[1], pad = (conv_kernel_ - 1) / 2;
+    const std::string name = "blk." + std::to_string(layer) + ".attn";
+    const int64_t t = x->ne[1], dk = d_model_ / heads_, valid = caches.valid, keys_n = valid + t;
+    ggml_tensor * h = layer_norm(ctx, x, name + "_norm");
+    ggml_tensor * cache = caches.attention(layer);
+    ggml_tensor * keys = h;
+    if (valid > 0) {
+        keys = ggml_concat(ctx, ggml_view_2d(ctx, cache, d_model_, valid, cache->nb[1], (size_t) (context_ - valid) * cache->nb[1]), h, 1);
+    }
+    const int64_t kept = std::min<int64_t>(context_, keys_n);
+    g.copy(ggml_view_2d(ctx, keys, d_model_, kept, keys->nb[1], (size_t) (keys_n - kept) * keys->nb[1]),
+           ggml_view_2d(ctx, cache, d_model_, kept, cache->nb[1], (size_t) (context_ - kept) * cache->nb[1]));
+
+    ggml_tensor * q = ggml_reshape_3d(ctx, linear(ctx, h, name + "_q", use_bias_), dk, heads_, t);
+    ggml_tensor * k = ggml_reshape_3d(ctx, linear(ctx, keys, name + "_k", use_bias_), dk, heads_, keys_n);
+    ggml_tensor * v = ggml_reshape_3d(ctx, linear(ctx, keys, name + "_v", use_bias_), dk, heads_, keys_n);
+    auto heads = [&](ggml_tensor * y, int64_t n) {
+        return ggml_permute(ctx, ggml_reshape_3d(ctx, y, dk, heads_, n), 0, 2, 1, 3);
+    };
+    ggml_tensor * projected;
+    int64_t span;
+    if (in.pos) {
+        projected = mul_mat(ctx, m_.tensor(name + "_pos.weight"), in.pos);
+        span = keys_n - 1;
+    } else {
+        projected = positions_->projected.at(name);
+        span = cached_span_;
+    }
+    projected = ggml_view_2d(ctx, projected, d_model_, keys_n + t - 1, projected->nb[1], (size_t) (span - (keys_n - 1)) * projected->nb[1]);
+    ggml_tensor * p = heads(projected, keys_n + t - 1);
+    ggml_tensor * qu = heads(ggml_add(ctx, q, m_.tensor(name + "_pos_bias_u")), t);
+    ggml_tensor * qv = heads(ggml_add(ctx, q, m_.tensor(name + "_pos_bias_v")), t);
+
+    ggml_tensor * ac = mul_mat(ctx, heads(k, keys_n), qu);
+    ggml_tensor * bd = mul_mat(ctx, p, qv);
+    bd = ggml_view_3d(ctx, bd, keys_n, t, heads_, (size_t) (keys_n + t - 2) * sizeof(float), bd->nb[2], (size_t) (t - 1) * sizeof(float));
+    ggml_tensor * weights = ggml_soft_max_ext(ctx, ggml_add(ctx, ac, bd), nullptr, 1.0f / std::sqrt((float) dk), 0.0f);
+    ggml_tensor * vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
+    ggml_tensor * out = mul_mat(ctx, vt, weights);
+    out = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, out, 0, 2, 1, 3)), d_model_, t);
+    return ggml_add(ctx, x, linear(ctx, out, name + "_out", use_bias_));
+}
+
+/**
+ * ConformerConvolution.forward() (nemo/collections/asr/parts/submodules/conformer_modules.py): pointwise to twice
+ * the channels, GLU, a depthwise convolution over time, a norm, Swish and pointwise back. The norm is a batch norm,
+ * folded into the depthwise convolution by the converter, after a convolution with symmetric zero padding, or a layer
+ * norm after a causal convolution (CausalConv1D), whose frames before its input `cache` holds and which the input's last
+ * frames replace. The depthwise convolution takes [channels, T] as it is, an image one row high with the padding of its
+ * width, rather than transposed for ggml_ssm_conv() and padded by two concatenations, which copy it three times.
+ */
+ggml_tensor * Encoder::convolution(Graph & g, ggml_tensor * x, const std::string & name, ggml_tensor * cache) const {
+    ggml_context * ctx = g.ctx();
+    const int64_t t = x->ne[1];
     ggml_tensor * h = layer_norm(ctx, x, name + "_norm");
     h = ggml_mul(ctx, linear(ctx, h, name + "_pw1_a", use_bias_), ggml_sigmoid(ctx, linear(ctx, h, name + "_pw1_gate", use_bias_)));
-    h = ggml_cont(ctx, ggml_transpose(ctx, h));
-    h = ggml_concat(ctx, g.zeros(pad, d_model_), h, 0);
-    h = ggml_concat(ctx, h, g.zeros(pad, d_model_), 0);
-    h = ggml_ssm_conv(ctx, ggml_reshape_3d(ctx, h, t + 2 * pad, d_model_, 1), m_.tensor(name + "_dw.weight"));
-    h = ggml_silu(ctx, ggml_add(ctx, ggml_reshape_2d(ctx, h, d_model_, t), m_.tensor(name + "_dw.bias")));
+    ggml_tensor * kernel = ggml_reshape_4d(ctx, m_.tensor(name + "_dw.weight"), conv_kernel_, 1, 1, d_model_);
+    int pad = conv_before_;
+    if (cache) {
+        h = ggml_concat(ctx, cache, h, 1);
+        g.copy(ggml_view_2d(ctx, h, d_model_, conv_before_, h->nb[1], (size_t) t * h->nb[1]), cache);
+        pad = 0;
+    }
+    h = ggml_reshape_2d(ctx, depthwise(ctx, ggml_reshape_3d(ctx, h, d_model_, h->ne[1], 1), kernel, 1, pad, 0), d_model_, t);
+    if (!conv_layer_norm_ || use_bias_) h = ggml_add(ctx, h, m_.tensor(name + "_dw.bias"));
+    if (conv_layer_norm_) h = layer_norm(ctx, h, name + "_dw_norm");
+    h = ggml_silu(ctx, h);
     return ggml_add(ctx, x, linear(ctx, h, name + "_pw2", use_bias_));
 }
 
-ggml_tensor * Encoder::build(Graph & g, const std::vector<float> & features, int64_t frames, EncoderStages * stages) const {
+ggml_tensor * Encoder::conformer(Graph & g, ggml_tensor * x, EncoderCaches * caches, EncoderStages * stages) const {
     ggml_context * ctx = g.ctx();
-    ggml_tensor * x = subsample(g, features, frames);
-    if (stages) stages->subsampled = x;
     const int64_t t = x->ne[1];
     if (xscale_ != 1.0f) x = ggml_scale(ctx, x, xscale_);
-
-    const AttentionInputs in = attention_inputs(g, t);
+    const AttentionInputs in = attention_inputs(g, caches ? caches->valid + t : t);
 
     // ConformerLayer.forward() (conformer_modules.py): a half-step feed-forward, attention, convolution, another
     // half-step feed-forward, each on a pre-norm residual, and a final norm.
     for (int l = 0; l < layers_; l++) {
         const std::string p = "blk." + std::to_string(l) + ".";
         x = feed_forward(ctx, x, p + "ff1");
-        x = attention(g, x, in, p + "attn");
-        x = convolution(g, x, p + "conv");
+        x = caches ? chunk_attention(g, x, in, *caches, l) : attention(g, x, in, p + "attn");
+        x = convolution(g, x, p + "conv", caches ? caches->convolution(l) : nullptr);
         x = feed_forward(ctx, x, p + "ff2");
         x = layer_norm(ctx, x, p + "out_norm");
         if (stages) stages->layers.push_back(x);
     }
+    return x;
+}
+
+ggml_tensor * Encoder::build(Graph & g, const std::vector<float> & features, int64_t frames, EncoderStages * stages) const {
+    if (chunked_) throw std::logic_error("a streaming encoder runs chunk by chunk with build_chunk()");
+    ggml_tensor * x = subsample(g, features, frames);
+    if (stages) stages->subsampled = x;
+    return conformer(g, x, nullptr, stages);
+}
+
+ggml_tensor * Encoder::build_chunk(Graph & g, const std::vector<float> & features, const ChunkInput & chunk, EncoderCaches & caches,
+                                   EncoderStages * stages) const {
+    ggml_context * ctx = g.ctx();
+    const int64_t frames = chunk.cached + chunk.fresh;
+    std::vector<float> input((size_t) (frames * mels_), 0.0f);
+    for (int64_t f = 0; f < frames; f++) {
+        const int64_t source = chunk.start - chunk.cached + f;
+        if (source >= 0) std::copy_n(&features[(size_t) (source * mels_)], mels_, &input[(size_t) (f * mels_)]);
+    }
+    ggml_tensor * x = subsample(g, input, frames);
+    x = ggml_view_2d(ctx, x, d_model_, x->ne[1] - chunk.drop, x->nb[1], (size_t) chunk.drop * x->nb[1]);
+    if (stages) stages->subsampled = x;
+    x = conformer(g, x, &caches, stages);
+    caches.valid = std::min<int64_t>(context_, caches.valid + x->ne[1]);
     return x;
 }
 

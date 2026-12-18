@@ -30,7 +30,6 @@
 #include "args.h"
 #include "backend.h"
 #include "compare.h"
-#include "ggml-cpu.h"
 #include "json-reader.h"
 #include "npy.h"
 #include "qwen3-asr/layout.h"
@@ -209,7 +208,7 @@ int main(int argc, char ** argv) {
             // activations to 8 bits too, and 23.3 and 21.7 dB on Metal. The greedy choices where these errors exceed the
             // dump's margin between two tokens differ, which the steps below tell from a defect.
             const ggml_type type = m.tensor("dec.blk.0.attn_q")->type;
-            const double threshold_db = type == GGML_TYPE_Q8_0 ? 15 : type == GGML_TYPE_F32 && ggml_backend_is_cpu(backend) ? 90 : 35;
+            const double threshold_db = type == GGML_TYPE_Q8_0 ? 15 : type == GGML_TYPE_F32 && is_cpu_backend(backend) ? 90 : 35;
             std::printf("prefill logits threshold: %.0f dB\n", threshold_db);
             // The parse of texts that hold what the dumps do not: repetitions, whitespace, outputs without <asr_text>, and
             // the languages before it.

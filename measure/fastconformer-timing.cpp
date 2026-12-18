@@ -2,7 +2,8 @@
 // audio. One untimed recognition of each input warms the device. Each JSON line is one measured run; core_total_ms
 // includes detokenization but excludes input loading and model loading. Profiling does not change graph boundaries.
 //
-// The decoding computes on the CPU's copy of its tensors (cpu) or on the model's device (device).
+// A transducer's decoding computes on the CPU's copy of its tensors (cpu) or on the model's device (device); a CTC
+// decoding computes on the host either way.
 //
 // usage: fastconformer-timing <model.gguf> <gpu|cpu|device name> <decoding> <cpu|device> <runs> <dump dir>...
 
@@ -51,11 +52,12 @@ int main(int argc, char ** argv) {
             const auto audio = read_npy((dir / "audio.npy").u8string()).f32;
             for (int run = -1; run < runs; run++) {
                 const auto start = Clock::now();
-                const auto features = recognizer.frontend().features(audio);
+                int64_t frames = 0;
+                const auto features = recognizer.features(audio, frames);
                 const auto frontend_end = Clock::now();
                 Graph graph;
-                auto * encoded = recognizer.encoder().build(graph, features, recognizer.frontend().frames(audio.size()));
-                auto * projected = recognizer.joint().project_encoder(graph.ctx(), encoded);
+                auto * encoded = recognizer.encoder().build(graph, features, frames);
+                auto * projected = recognizer.project(graph.ctx(), encoded);
                 graph.output(projected);
                 const auto build_end = Clock::now();
                 graph.compute(backend.get(), allocator.get());

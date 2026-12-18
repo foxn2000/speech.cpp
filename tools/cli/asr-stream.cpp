@@ -22,6 +22,7 @@
 #include <unistd.h>
 #endif
 
+#include "enhancement.h"
 #include "microphone.h"
 #include "realtime-events.h"
 #include "regions.h"
@@ -90,7 +91,9 @@ public:
         if (check(cancellation.run(request.get(), [&] { return speech_transcribe(request.get()); })) == SPEECH_CANCELLED) return std::nullopt;
         std::lock_guard<std::mutex> lock(mutex_);
         if (provisional) readings_++;
-        else took_[utterance] = seconds_since(t0);
+        // An utterance's last recognition is the one it completes with: its own, or the reading of the same samples that
+        // ran while the silence that ended it went on.
+        took_[utterance] = seconds_since(t0);
         return transcript_of(speech_request_result(request.get()), false);
     }
 
@@ -109,6 +112,25 @@ private:
     std::mutex mutex_;
     std::map<uint64_t, double> took_;
     size_t readings_ = 0;
+};
+
+/** Enhances each utterance on the command line's enhancement model, which serves the assembly alone. */
+class ModelEnhancer : public utterances::Enhancer {
+public:
+    ModelEnhancer(speech_model * model, std::vector<RequestOption> options) : model_(model), options_(std::move(options)) {}
+
+    std::unique_ptr<utterances::Reservation> reserve() override { return std::make_unique<utterances::Reservation>(); }
+
+    std::optional<std::pair<std::vector<float>, int>> enhance(utterances::Reservation &, std::vector<float> samples, int rate,
+                                                               Cancellation & cancellation) override {
+        std::optional<Enhanced> enhanced = enhance_whole(model_, samples, rate, options_, cancellation);
+        if (!enhanced) return std::nullopt;
+        return std::make_pair(std::move(enhanced->samples), enhanced->rate);
+    }
+
+private:
+    speech_model * model_;
+    std::vector<RequestOption> options_;
 };
 
 /**
@@ -206,7 +228,8 @@ private:
 
 int transcribe_stream(const CommandLine & line, FILE * out, speech_model * recognizer, const std::vector<RequestOption> & options,
                       speech_model * detector, const std::vector<RequestOption> & detection, speech_model * diarizer,
-                      const std::vector<RequestOption> & diarization, bool json) {
+                      const std::vector<RequestOption> & diarization, speech_model * enhancer, const std::vector<RequestOption> & enhancement,
+                      bool json) {
     // The recognition's options are refused before any audio, as a file's are, where they would otherwise wait for the
     // first utterance, which silence never brings.
     check_recognition(recognizer, options);
@@ -217,6 +240,12 @@ int transcribe_stream(const CommandLine & line, FILE * out, speech_model * recog
     const bool verbose = line.has("-v");
 
     ModelRecognizer recognition(recognizer);
+    std::optional<ModelEnhancer> enhancing;
+    if (enhancer) {
+        // The enhancement's options are refused before any audio too.
+        apply_options(enhancement_request(enhancer, std::vector<float>(1, 0.0f), 16000, {}).get(), enhancement);
+        enhancing.emplace(enhancer, enhancement);
+    }
     TextOutput text(out);
     realtime::Events events([out](const std::string & event) {
         std::fprintf(out, "%s\n", event.c_str());
@@ -249,8 +278,8 @@ int transcribe_stream(const CommandLine & line, FILE * out, speech_model * recog
                          recognition.took(e.utterance), e.transcript.stop == SPEECH_STOP_MODEL_LIMIT ? ", stopped at the most the model writes" : "");
         }
         times.erase(e.utterance);
-    });
-    assembly.ask(utterances::Asked{"", options});
+    }, enhancing ? &*enhancing : nullptr);
+    assembly.ask(utterances::Asked{"", options, enhancer != nullptr});
     assembly.detect(std::make_unique<utterances::Detection>(detector, nullptr, detection, rate));
     if (diarizer) assembly.diarize(std::make_unique<Diarization>(diarizer, nullptr, diarization, rate));
 
@@ -258,20 +287,8 @@ int transcribe_stream(const CommandLine & line, FILE * out, speech_model * recog
         std::fprintf(stderr, "listening to %s at %d Hz; Ctrl-C ends\n", microphone->name().c_str(), rate);
         interrupted = false;
         std::signal(SIGINT, on_interrupt);
-        // A microphone always hears some noise, so audio of nothing but zeros for seconds is one the system keeps from
-        // the program, as macOS does without the terminal's permission to use the microphone.
-        double silent = 0;
-        bool warned = false;
         while (!interrupted && !failed()) {
             const std::vector<float> samples = microphone->take(std::chrono::milliseconds(50));
-            bool zeros = true;
-            for (const float s : samples) zeros = zeros && s == 0;
-            silent = zeros ? silent + (double) samples.size() / rate : 0;
-            if (silent >= 3 && !warned) {
-                std::fprintf(stderr, "the microphone has given nothing but zeros for 3 s: check that it is not muted, and on macOS that the terminal "
-                                     "may use it (System Settings, Privacy & Security, Microphone)\n");
-                warned = true;
-            }
             assembly.push(samples.data(), samples.size());
             // The microphone cannot wait, and audio is not dropped, so audio held past the bound ends the run.
             if (assembly.held() > kHeld) throw past_the_bound(assembly, rate);

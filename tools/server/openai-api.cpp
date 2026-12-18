@@ -83,6 +83,30 @@ void send_error(httplib::Response & res, const ApiError & e) {
     res.set_content(error_json(e), "application/json");
 }
 
+namespace {
+
+/** The WAV file that "original_audio" gives as base64; anything else throws an ApiError naming the member. */
+Wav original_wav(const std::string & text) {
+    std::string bytes;
+    try {
+        bytes = base64_decode(text);
+    } catch (const std::invalid_argument & e) {
+        throw ApiError{400, std::string("\"original_audio\" is not base64: ") + e.what() + ". Give a WAV file as base64.", "original_audio",
+                       "invalid_value"};
+    }
+    if (bytes.size() < 12 || bytes.compare(0, 4, "RIFF") != 0 || bytes.compare(8, 4, "WAVE") != 0) {
+        throw ApiError{400, "\"original_audio\" is not a WAV file. speech.cpp reads WAV alone (16-, 24- or 32-bit PCM or 32-bit float) as base64.",
+                       "original_audio", "unsupported_value"};
+    }
+    try {
+        return parse_wav(bytes, "original_audio");
+    } catch (const Error & e) {
+        throw ApiError{400, std::string("\"original_audio\" cannot be read: ") + e.what() + ".", "original_audio", "invalid_value"};
+    }
+}
+
+}  // namespace
+
 SpeechRequest read_speech_request(const std::string & body, const std::string & model_name) {
     JsonValue json;
     try {
@@ -91,7 +115,7 @@ SpeechRequest read_speech_request(const std::string & body, const std::string & 
         throw ApiError{400, std::string("The body cannot be read as JSON: ") + e.what() + ". Send one JSON object.", "", ""};
     }
     if (json.kind != JsonValue::Kind::Object) throw ApiError{400, "The body is not a JSON object. Send one JSON object.", "", ""};
-    const std::vector<std::string> own = {"model", "input", "response_format", "stream_format"};
+    const std::vector<std::string> own = {"model", "input", "response_format", "stream_format", "original_audio"};
     SpeechRequest r;
     std::vector<std::pair<std::string, const JsonValue *>> text;
     for (const auto & [name, value] : json.members) {
@@ -109,7 +133,7 @@ SpeechRequest read_speech_request(const std::string & body, const std::string & 
                 throw ApiError{400, std::string(e.what()) + ".", name, "invalid_type"};
             }
         } else {
-            throw unknown_member(name, "model, input, response_format, stream_format and the options " + option_names());
+            throw unknown_member(name, "model, input, response_format, stream_format, original_audio and the options " + option_names());
         }
     }
     const auto member = [&](const std::string & name) -> const std::string * {
@@ -133,6 +157,11 @@ SpeechRequest read_speech_request(const std::string & body, const std::string & 
                        "unsupported_value"};
     }
     r.sse = stream_format == "sse";
+    if (const std::string * audio = member("original_audio")) {
+        const Wav wav = original_wav(*audio);
+        r.original_audio = wav.mono();
+        r.original_sample_rate = wav.sample_rate;
+    }
     if (r.sse && r.format != "pcm") {
         throw ApiError{400, "stream_format \"sse\" carries \"pcm\" audio; give \"response_format\": \"pcm\" with it.", "response_format",
                        "unsupported_value"};
@@ -140,24 +169,55 @@ SpeechRequest read_speech_request(const std::string & body, const std::string & 
     return r;
 }
 
+namespace {
+
+/** The WAV file of a form's "file"; anything else throws an ApiError naming the file. */
+Wav form_wav(const FormPart & file) {
+    const std::string & bytes = file.content;
+    if (bytes.size() < 12 || bytes.compare(0, 4, "RIFF") != 0 || bytes.compare(8, 4, "WAVE") != 0) {
+        throw ApiError{400, "The file " + json_string(file.filename) + " is not a WAV file. speech.cpp reads WAV alone (16-, 24- or 32-bit PCM or "
+                       "32-bit float); convert the audio first, for example with ffmpeg -i in.mp3 out.wav.",
+                       "file", "unsupported_value"};
+    }
+    try {
+        return parse_wav(bytes, file.filename);
+    } catch (const Error & e) {
+        throw ApiError{400, std::string("The file cannot be read: ") + e.what() + ".", "file", "invalid_value"};
+    }
+}
+
+}  // namespace
+
 TranscriptionRequest read_transcription_request(bool multipart, const std::vector<FormPart> & parts, const std::string & model_name,
-                                                bool gives_times, bool tells_speakers) {
+                                                bool gives_times, bool tells_speakers, const std::vector<RequestOption> & defaults) {
     if (!multipart) {
         throw ApiError{400, "The body is not multipart/form-data. Send the audio as the form's \"file\", as OpenAI's create transcription takes it.",
                        "", ""};
     }
-    std::vector<std::string> known = {"file", "model", "language", "prompt", "response_format", "decoding", "chunking_strategy", "chunking_strategy[type]"};
+    std::vector<std::string> known = {"file", "model", "language", "prompt", "response_format", "decoding", "transcript_mode",
+                                      "keywords_alpha", "keywords_guard", "noise_reduction", "chunking_strategy", "chunking_strategy[type]"};
     for (const VadMember & m : kServerVad) known.push_back(std::string("chunking_strategy[") + m.name + "]");
     std::string listed;
     for (const std::string & name : known) listed += name + ", ";
     std::map<std::string, const FormPart *> given;
     std::vector<std::string> granularities;
+    std::optional<std::string> keywords;
     for (const FormPart & part : parts) {
         if (part.name == "timestamp_granularities[]") {
             granularities.push_back(part.content);
             continue;
         }
-        if (std::find(known.begin(), known.end(), part.name) == known.end()) throw unknown_member(part.name, listed + "and timestamp_granularities[]");
+        if (part.name == "keywords[]") {
+            if (part.content.find_first_of("\r\n") != std::string::npos) {
+                throw ApiError{400, "A keyword holds a line break; give each keyword, with its readings, as one keywords[] of one line.",
+                               "keywords[]", "invalid_value"};
+            }
+            keywords = keywords ? *keywords + "\n" + part.content : part.content;
+            continue;
+        }
+        if (std::find(known.begin(), known.end(), part.name) == known.end()) {
+            throw unknown_member(part.name, listed + "keywords[] and timestamp_granularities[]");
+        }
         if (given.count(part.name)) throw ApiError{400, "\"" + part.name + "\" is given twice; give it once.", part.name, "invalid_value"};
         given[part.name] = &part;
     }
@@ -166,7 +226,7 @@ TranscriptionRequest read_transcription_request(bool multipart, const std::vecto
         return found == given.end() ? nullptr : found->second;
     };
     const FormPart * file = field("file"), * model = field("model"), * language = field("language"), * prompt = field("prompt"),
-                   * format = field("response_format"), * decoding = field("decoding");
+                   * format = field("response_format"), * decoding = field("decoding"), * mode = field("transcript_mode");
     if (model && model->content != model_name) throw not_served(model->content, model_name);
     if (!file) throw ApiError{400, "The request has no \"file\"; it is required.", "file", "missing_required_parameter"};
     if (!file->file) throw ApiError{400, "\"file\" is a field; send it as a file, with a filename.", "file", "invalid_type"};
@@ -203,28 +263,97 @@ TranscriptionRequest read_transcription_request(bool multipart, const std::vecto
                        "chunking_strategy \"auto\" with it.",
                        "chunking_strategy", "missing_required_parameter"};
     }
+    // speech.cpp's own field under the name of the Realtime session's, whose two types both run the enhancement model held.
+    if (const FormPart * reduction = field("noise_reduction")) {
+        if (reduction->content != "near_field" && reduction->content != "far_field") {
+            throw ApiError{400, "noise_reduction is " + json_string(reduction->content) + "; give \"near_field\" or \"far_field\", or leave it out.",
+                           "noise_reduction", "invalid_value"};
+        }
+        r.enhance = true;
+    }
     if (language) r.options.push_back({SPEECH_OPT_LANGUAGE, language->content});
     if (prompt) r.options.push_back({SPEECH_OPT_PROMPT, prompt->content});
     if (decoding) r.options.push_back({SPEECH_OPT_DECODING, decoding->content});
+    if (mode) r.options.push_back({SPEECH_OPT_TRANSCRIPT_MODE, mode->content});
+    if (keywords) r.options.push_back({SPEECH_OPT_KEYWORDS, *keywords});
+    // speech.cpp's own fields, how a model that takes keywords boosts them, read as the command line reads them.
+    for (const speech_option option : {SPEECH_OPT_KEYWORDS_ALPHA, SPEECH_OPT_KEYWORDS_GUARD}) {
+        const std::string name = speech_option_name(option);
+        const FormPart * part = field(name);
+        if (!part) continue;
+        try {
+            r.options.push_back({option, option_from_text(option, part->content)});
+        } catch (const std::invalid_argument &) {
+            throw ApiError{400, name + " is " + json_string(part->content) + "; it takes " +
+                                    (speech_option_type(option) == SPEECH_TYPE_BOOL ? "true or false" : "a number") + ".",
+                           name, "invalid_type"};
+        }
+    }
     // OpenAI's verbose_json requires the language, the duration and the text alone, and its timestamp granularity is
-    // segment unless the request names one: a model that gives no times answers it without segments, and refuses a
-    // granularity the request names.
-    r.timestamps = r.format == "verbose_json" && (gives_times || !granularities.empty());
+    // segment unless the request names one: a model that gives no times, as none does with keywords, answers it without
+    // segments, and refuses a granularity the request names.
+    const std::vector<RequestOption> in_effect = with_defaults(defaults, r.options);
+    const bool with_keywords = std::any_of(in_effect.begin(), in_effect.end(), [](const RequestOption & o) {
+        return o.option == SPEECH_OPT_KEYWORDS && !std::get<std::string>(o.value).empty();
+    });
+    r.timestamps = r.format == "verbose_json" && ((gives_times && !with_keywords) || !granularities.empty());
     if (r.timestamps) r.options.push_back({SPEECH_OPT_TIMESTAMPS, true});
-    const std::string & bytes = file->content;
-    if (bytes.size() < 12 || bytes.compare(0, 4, "RIFF") != 0 || bytes.compare(8, 4, "WAVE") != 0) {
-        throw ApiError{400, "The file " + json_string(file->filename) + " is not a WAV file. speech.cpp reads WAV alone (16-, 24- or 32-bit PCM or "
-                       "32-bit float); convert the audio first, for example with ffmpeg -i in.mp3 out.wav.",
-                       "file", "unsupported_value"};
-    }
-    try {
-        const Wav wav = parse_wav(bytes, file->filename);
-        r.samples = wav.mono();
-        r.sample_rate = wav.sample_rate;
-    } catch (const Error & e) {
-        throw ApiError{400, std::string("The file cannot be read: ") + e.what() + ".", "file", "invalid_value"};
-    }
+    const Wav wav = form_wav(*file);
+    r.samples = wav.mono();
+    r.sample_rate = wav.sample_rate;
     return r;
+}
+
+EnhancementRequest read_enhancement_request(bool multipart, const std::vector<FormPart> & parts, const std::string & model_name) {
+    if (!multipart) {
+        throw ApiError{400, "The body is not multipart/form-data. Send the audio as the form's \"file\", as for /v1/audio/transcriptions.", "", ""};
+    }
+    std::map<std::string, const FormPart *> given;
+    for (const FormPart & part : parts) {
+        speech_option o;
+        if (part.name != "file" && part.name != "model" && part.name != "response_format" && !option_named(part.name, o)) {
+            throw unknown_member(part.name, "file, model, response_format and the options " + option_names());
+        }
+        if (given.count(part.name)) throw ApiError{400, "\"" + part.name + "\" is given twice; give it once.", part.name, "invalid_value"};
+        given[part.name] = &part;
+    }
+    EnhancementRequest r;
+    for (const auto & [name, part] : given) {
+        if (name == "file") continue;
+        if (name == "model") {
+            if (part->content != model_name) throw not_served(part->content, model_name);
+            continue;
+        }
+        if (name == "response_format") {
+            r.format = part->content;
+            if (r.format != "wav" && r.format != "pcm") {
+                throw ApiError{400, "The response_format " + json_string(r.format) + " is not supported; speech.cpp answers with \"wav\" or \"pcm\".",
+                               "response_format", "unsupported_value"};
+            }
+            continue;
+        }
+        // An option's field reads as the command line reads its flag's value.
+        speech_option option;
+        option_named(name, option);
+        try {
+            r.options.push_back({option, option_from_text(option, part->content)});
+        } catch (const std::invalid_argument & e) {
+            throw ApiError{400, e.what(), name, "invalid_type"};
+        }
+    }
+    const auto file = given.find("file");
+    if (file == given.end()) throw ApiError{400, "The request has no \"file\"; it is required.", "file", "missing_required_parameter"};
+    if (!file->second->file) throw ApiError{400, "\"file\" is a field; send it as a file, with a filename.", "file", "invalid_type"};
+    const Wav wav = form_wav(*file->second);
+    r.samples = wav.mono();
+    r.sample_rate = wav.sample_rate;
+    return r;
+}
+
+ApiError transcription_error(const Failure & failure) {
+    ApiError e = library_error(failure);
+    if (failure.option() == speech_option_name(SPEECH_OPT_KEYWORDS)) e.param = "keywords[]";
+    return e;
 }
 
 std::string sse_delta(const std::string & pcm) {

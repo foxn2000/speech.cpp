@@ -22,7 +22,6 @@
 #include "drama3/audio-decoder.h"
 #include "drama3/layout.h"
 #include "drama3/sampler.h"
-#include "ggml-cpu.h"
 #include "json-reader.h"
 #include "npy.h"
 #include "weight-types.h"
@@ -88,7 +87,7 @@ int main(int argc, char ** argv) {
     // 116.0 dB for the prompt and 110.3 dB for the frames, and 107.7 dB for a head's logits; on Metal, whose matrix
     // kernel rounds its inputs to half precision, 60.9, 68.7 and 64.2 dB. RoPE that turns the halves of each head's
     // channels rather than adjacent pairs gives 2.1, 4.1 and -5.0 dB on the CPU.
-    const double layer_db = ggml_backend_is_cpu(backend) ? 90 : 45, logits_db = layer_db;
+    const double layer_db = is_cpu_backend(backend) ? 90 : 45, logits_db = layer_db;
     bool ok = true;
 
     decoder.start(rows + n_steps);

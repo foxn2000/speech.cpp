@@ -16,6 +16,7 @@
 #include "error.h"
 #include "gguf.h"
 #include "log.h"
+#include "utf8.h"
 
 // speech quantize's writing of a model file in another weight type. The metadata is copied from the file's own bytes
 // rather than written through gguf's writer: gguf writes a tensor's axes up to its last above 1 (ggml_n_dims()), where
@@ -271,7 +272,7 @@ void write_model_file(const std::string & in, const std::string & out, const Wei
     }
 
     std::vector<uint8_t> bytes(gguf_get_data_offset(gguf.get()));
-    const File source(ggml_fopen(in.c_str(), "rb"), &std::fclose);
+    const File source(open_file(in, "rb"), &std::fclose);
     if (!source || std::fread(bytes.data(), 1, bytes.size(), source.get()) != bytes.size()) {
         throw Error(Fault::Io, "cannot read " + in + "; check that the file can be read", "model_path");
     }
@@ -314,7 +315,7 @@ void write_model_file(const std::string & in, const std::string & out, const Wei
     }
     pad(meta, alignment);
 
-    const File target(ggml_fopen(out.c_str(), "wb"), &std::fclose);
+    const File target(open_file(out, "wb"), &std::fclose);
     if (!target) throw Error(Fault::Io, "cannot create " + out + "; check that its folder exists and is writable", "out_path");
     created = true;
     write_bytes(target.get(), meta, out);

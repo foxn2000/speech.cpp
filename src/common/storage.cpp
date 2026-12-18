@@ -38,6 +38,12 @@ const std::vector<WeightType> & weight_types() {
     return types;
 }
 
+const std::vector<WeightType> & converted_weight_types() {
+    // gguf-py's LlamaFileType: MOSTLY_IQ2_S and MOSTLY_NVFP4.
+    static const std::vector<WeightType> types = {{28, GGML_TYPE_IQ2_S, "0.12.0"}, {39, GGML_TYPE_NVFP4, "0.12.0"}};
+    return types;
+}
+
 std::string tensor_type_text(ggml_type type) {
     std::string name = ggml_type_name(type);
     for (char & c : name) c = (char) std::toupper((unsigned char) c);

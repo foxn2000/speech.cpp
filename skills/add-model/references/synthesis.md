@@ -31,8 +31,9 @@ synthesis returns non-finite audio as a success.
 - **No gaps:** a chunk must arrive before the listener has played the previous one. Measure the arrival time of every
   chunk against the audio sent, on an Apple M5, an RTX 2080 and a slower machine (an M2), and record the smallest
   margin.
-- **Chunks and samples:** state whether the decoder's samples depend on how it is cut (see checks.md). If they do, keep a
-  fixed schedule; if they do not, sizes may follow the measured speed.
+- **Chunks and samples:** state whether the decoder's samples depend on how it is cut
+  ([checks.md](checks.md#bit-for-bit-claims)). If they do, keep a fixed schedule; if they do not, sizes may follow the
+  measured speed.
 - **Interruption:** a cancel stops between steps; the largest chunk bounds how long a cancel waits.
 
 ## What the official output adds

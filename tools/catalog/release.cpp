@@ -20,10 +20,10 @@
 #include "cache.h"
 #include "curl.h"
 #include "failure.h"
-#include "ggml.h"
 #include "json-reader.h"
 #include "json.h"
 #include "speech.h"
+#include "utf8.h"
 
 namespace fs = std::filesystem;
 
@@ -65,7 +65,7 @@ struct Kept {
 std::optional<Kept> read_kept() {
     try {
         const fs::path path = cache_dir() / "release.json";
-        std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(path.u8string().c_str(), "rb"), std::fclose);
+        std::unique_ptr<FILE, int (*)(FILE *)> f(open_file(path.u8string(), "rb"), std::fclose);
         if (!f) return std::nullopt;
         std::string text;
         char buffer[512];
@@ -96,7 +96,7 @@ void keep(const Kept & kept) {
     fs::path temporary = path;
     temporary += "." + std::to_string(pid) + ".tmp";
     const std::string text = "{\"checked\":" + std::to_string(kept.checked) + ",\"latest\":" + json_string(kept.latest) + "}\n";
-    FILE * f = ggml_fopen(temporary.u8string().c_str(), "wb");
+    FILE * f = open_file(temporary.u8string(), "wb");
     if (!f) throw io_failure("cannot write " + temporary.u8string());
     const bool written = std::fwrite(text.data(), 1, text.size(), f) == text.size();
     if (std::fclose(f) != 0 || !written) {
